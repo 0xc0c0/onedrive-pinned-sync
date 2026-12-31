@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    name: Hygiene and shell checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Nothing private in files or commit messages
+        run: sh build/check-hygiene.sh --tracked --history
+
+      - name: Shell lint
+        run: shellcheck build/check-hygiene.sh .githooks/pre-commit .githooks/commit-msg tests/check-hygiene.test.sh
+
+      - name: Hygiene check tests
+        run: sh tests/check-hygiene.test.sh
+
+  windows:
+    name: Lint and test (${{ matrix.shell }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Pester and PSScriptAnalyzer
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module -Name Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99 -Scope CurrentUser -Force -SkipPublisherCheck
+          Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force
+
+      - name: Lint
+        run: ./build/Invoke-Lint.ps1
+
+      - name: Test
+        run: ./build/Invoke-Tests.ps1

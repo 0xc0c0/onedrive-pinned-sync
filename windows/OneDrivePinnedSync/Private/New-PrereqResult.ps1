@@ -1,0 +1,27 @@
+function New-PrereqResult {
+    # Builds one line of the prerequisite report. It creates an object in memory only.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Creates an in-memory object; changes nothing.')]
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory = $true)] [string] $Id,
+        [Parameter(Mandatory = $true)] [ValidateSet('OK', 'Warning', 'ActionNeeded', 'Blocked', 'Skipped')] [string] $Status,
+        [AllowNull()] [AllowEmptyCollection()] [string[]] $Detail,
+        [string] $Fix = '',
+        # Values in Detail or Fix that identify this computer or its owner (paths, host names).
+        [AllowNull()] [AllowEmptyCollection()] [string[]] $Sensitive
+    )
+
+    if (-not $script:PrereqCatalog.Contains($Id)) {
+        throw "Unknown prerequisite check: $Id"
+    }
+
+    return [pscustomobject]@{
+        Id        = $Id
+        Name      = [string]$script:PrereqCatalog[$Id]
+        Status    = $Status
+        Detail    = @($Detail | Where-Object { $_ })
+        Fix       = $Fix
+        Sensitive = @($Sensitive | Where-Object { $_ })
+    }
+}

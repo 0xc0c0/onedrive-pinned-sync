@@ -1,0 +1,12 @@
+* text=auto
+
+# Shell scripts must keep Unix line endings wherever they are checked out.
+*.sh text eol=lf
+.githooks/* text eol=lf
+
+*.ps1 text
+*.psm1 text
+*.psd1 text
+*.json text
+*.md text
+*.yml text

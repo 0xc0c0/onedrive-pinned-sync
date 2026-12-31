@@ -1,0 +1,12 @@
+{
+  "source": "C:\\Users\\you\\Contoso\\Team Site - Documents",
+  "remote": {
+    "host": "linux-host.example.org",
+    "port": 22,
+    "user": "you"
+  },
+  "wsl": {
+    "distribution": ""
+  },
+  "exclude": ["~$*", "*.tmp", "desktop.ini", "Thumbs.db"]
+}

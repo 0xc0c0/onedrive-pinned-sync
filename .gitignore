@@ -1,0 +1,39 @@
+# Anything that describes one person's computer, account or organization stays out of
+# the repository. Settings live in a config file outside the clone (see README.md);
+# these rules are a second line of defence, and build/check-hygiene.sh is a third.
+
+# Local settings
+config.json
+*.local.json
+*.local.psd1
+.env
+.env.*
+
+# Your private word list for build/check-hygiene.sh
+.hygiene-denylist
+
+# Keys and host lists
+id_rsa*
+id_dsa*
+id_ecdsa*
+id_ed25519*
+known_hosts
+authorized_keys
+*.pem
+*.pfx
+*.p12
+*.key
+*.kdbx
+
+# Logs and test output
+*.log
+testResults*.xml
+coverage*.xml
+
+# Editors and operating systems
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
