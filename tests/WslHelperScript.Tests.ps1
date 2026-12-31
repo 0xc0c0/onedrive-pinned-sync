@@ -150,6 +150,27 @@ Describe 'The helper script that runs inside WSL' -Skip:($script:LabProblem -ne 
             $run.Output | Should -Contain '@@visible=yes'
         }
 
+        It 'is not put off in <Shell> by a byte order mark in front of everything, as Windows PowerShell can send one' -ForEach $script:Shells {
+            $mark = [string][char]0xFEFF
+            $plain = Invoke-Lab -FilePath $Program -ArgumentList ($Option + @('-s')) -InputText (Get-HelperInput -Verb 'probe') -Environment $script:WslEnvironment
+            $marked = Invoke-Lab -FilePath $Program -ArgumentList ($Option + @('-s')) -InputText ($mark + (Get-HelperInput -Verb 'probe')) -Environment $script:WslEnvironment
+            $marked.ExitCode | Should -Be 0
+            # The same answer, and not a line more: the shell's complaint about the mark goes nowhere.
+            $marked.Output | Should -Be $plain.Output
+            $marked.Output | Should -Contain '@@probe=complete'
+
+            # The values of a request still arrive exactly.
+            $run = Invoke-Lab -FilePath $Program -ArgumentList ($Option + @('-s')) -Environment $script:WslEnvironment `
+                -InputText ($mark + (Get-HelperInput -Verb 'inspect' -Argument @('team', '127.0.0.1', [string]$script:Port, 'you', $script:OddFolder)))
+            $run.ExitCode | Should -Be 0
+            $run.Output | Should -Contain "@@path=$($script:OddFolder)"
+            @($run.Output | Where-Object { $_ -notlike '@@*' }) | Should -BeNullOrEmpty
+
+            # And a refused request is still refused with its own exit code.
+            $run = Invoke-Lab -FilePath $Program -ArgumentList ($Option + @('-s')) -InputText ($mark + (Get-HelperInput -Verb 'key' -Argument '../x')) -Environment $script:WslEnvironment
+            $run.ExitCode | Should -Be 64
+        }
+
         It 'reads nothing but the request from its input: what follows the script is not run' {
             $marker = Join-Path -Path $TestDrive -ChildPath 'must-not-exist'
             $text = (Get-HelperInput -Verb 'probe') + "`ntouch '$marker'`n"

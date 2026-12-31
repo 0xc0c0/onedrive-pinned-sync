@@ -191,4 +191,37 @@ Describe 'The pinned-sync script' {
         & $script:Starter nonsense 2>&1 | Out-Null
         $LASTEXITCODE | Should -Be 1
     }
+
+    It 'can be started from a PowerShell 7 window, whose module search path Windows PowerShell cannot use' -Skip:(-not $script:OnWindows) {
+        # What a PowerShell 7 window hands down to the programs it starts: a search path
+        # with a module of the same name as one of Windows PowerShell's own, which Windows
+        # PowerShell cannot load. The check needs a command from that module.
+        $modules = Join-Path -Path $TestDrive -ChildPath 'newer-modules'
+        $folder = Join-Path -Path $modules -ChildPath 'Microsoft.PowerShell.Security'
+        New-Item -Path $folder -ItemType Directory -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path -Path $folder -ChildPath 'Microsoft.PowerShell.Security.psd1') -Value @(
+            '@{'
+            "    ModuleVersion     = '7.0.0.0'"
+            "    GUID              = 'b7a3c2de-5f10-4c7e-9d4b-2f6a8e1c0d35'"
+            "    PowerShellVersion = '7.0'"
+            "    CmdletsToExport   = @('Get-ExecutionPolicy')"
+            '}'
+        )
+
+        $config = Join-Path -Path $TestDrive -ChildPath 'no-settings-yet.json'
+        $before = $env:PSModulePath
+        $env:PSModulePath = $modules + ';' + $before
+        try {
+            $output = @(& $script:Starter check -ConfigPath $config 2>&1)
+            $code = $LASTEXITCODE
+        }
+        finally {
+            $env:PSModulePath = $before
+        }
+
+        $text = $output -join "`n"
+        $text | Should -Not -BeLike '*could not be loaded*'
+        $text | Should -BeLike '*Script execution policy*Summary: *'
+        $code | Should -BeIn @(0, 1, 2) -Because $text
+    }
 }

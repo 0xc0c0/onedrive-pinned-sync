@@ -33,8 +33,15 @@ function ConvertTo-ShellWord {
 }
 
 function Get-WslHelperInput {
-    # What the shell inside WSL reads: one line that sets the request and its values, then
-    # the helper script, which acts on them.
+    # What the shell inside WSL reads: a line that does nothing, one line that sets the
+    # request and its values, then the helper script, which acts on them.
+    #
+    # The line that does nothing is there for Windows PowerShell. Where the console uses
+    # UTF-8, the .NET Framework puts a byte order mark in front of whatever is sent to a
+    # program (see Invoke-NativeCommand). A shell takes the mark for the start of a word.
+    # Stuck to ":", it makes the name of a command that does not exist, and the complaint
+    # about that goes nowhere; the lines after it are read as they were written. Without
+    # the mark, ":" does nothing.
     [CmdletBinding()]
     [OutputType([string])]
     param(
@@ -43,7 +50,7 @@ function Get-WslHelperInput {
     )
 
     $words = @(@($Verb) + @($Argument) | ForEach-Object { ConvertTo-ShellWord -Value ([string]$_) })
-    return ('set -- ' + ($words -join ' ') + "`n" + (Get-WslHelperText))
+    return (": 2>/dev/null`n" + 'set -- ' + ($words -join ' ') + "`n" + (Get-WslHelperText))
 }
 
 function Invoke-WslHelper {

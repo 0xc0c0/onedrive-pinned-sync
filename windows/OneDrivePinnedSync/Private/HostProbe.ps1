@@ -166,7 +166,14 @@ function ConvertTo-NativeArgument {
 function Invoke-NativeCommand {
     # Runs a program with no console input, collects what it prints, and gives up after a
     # time limit instead of waiting for ever. InputText, if given, is all the program
-    # receives on its standard input.
+    # receives on its standard input, as UTF-8.
+    #
+    # One exception, which cannot be avoided from here: on Windows PowerShell, when the
+    # console's input code page is UTF-8, the .NET Framework itself writes a byte order
+    # mark to the program's input as it starts the program, before anything of ours.
+    # (PowerShell 7 does not. The only way to stop it is to change the console's
+    # encoding, which would reach beyond this process.) So what is sent has to begin with
+    # something that a byte order mark in front of it does not break.
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param(
@@ -210,10 +217,9 @@ function Invoke-NativeCommand {
         $standardOutput = $process.StandardOutput.ReadToEndAsync()
         $standardError = $process.StandardError.ReadToEndAsync()
 
-        # Input goes to the pipe itself, as plain UTF-8 bytes. The text writer that .NET
-        # puts on top of the pipe is never used: on Windows PowerShell it can add a byte
-        # order mark. Closing the pipe means a program that asks a question gets no answer
-        # rather than waiting.
+        # Input goes to the pipe itself, as plain UTF-8 bytes; the text writer that .NET
+        # puts on top of the pipe is not used. Closing the pipe means a program that asks
+        # a question gets no answer rather than waiting.
         $inputPipe = $process.StandardInput.BaseStream
         $inputClosed = $false
         $pendingWrite = $null

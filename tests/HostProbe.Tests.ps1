@@ -88,19 +88,37 @@ switch ($Mode) {
         $result.Output | Should -Contain 'read=[first line]'
     }
 
-    It 'sends the input as plain UTF-8, byte for byte: no byte order mark, no changed line ends' {
+    It 'sends the input as UTF-8, byte for byte, with no changed line ends' {
         # 'e' with an acute accent is two bytes in UTF-8, so 9 characters make 10 bytes.
         $text = "#!/bin/sh`n" + [char]0xE9 + "`n" + ('x' * 5) + "`n"
         $result = Invoke-Helper -HelperArguments @('bytes') -InputText $text
         $result.ExitCode | Should -Be 0
-        $result.Output | Should -Contain 'count=19 first=[23 21 2f 62] cr=0 lf=3'
+
+        $exact = 'count=19 first=[23 21 2f 62] cr=0 lf=3'
+        if ($PSVersionTable.PSVersion.Major -ge 6) {
+            $result.Output | Should -Contain $exact
+        }
+        else {
+            # Windows PowerShell: the .NET Framework may have put a byte order mark first
+            # (it does when the console's input code page is UTF-8). Nothing else differs.
+            $marked = 'count=22 first=[ef bb bf 23] cr=0 lf=3'
+            @($result.Output | Where-Object { $_ -eq $exact -or $_ -eq $marked }).Count | Should -Be 1 -Because "the program reported: $($result.Output -join ' | ')"
+        }
     }
 
     It 'delivers input much larger than a pipe holds' {
         $text = ('0123456789abcdef' * 64 + "`n") * 300
         $result = Invoke-Helper -HelperArguments @('bytes') -InputText $text
         $result.TimedOut | Should -BeFalse
-        ($result.Output -join ' ') | Should -BeLike "*count=$($text.Length) *"
+        $said = $result.Output -join ' '
+        $said | Should -BeLike '* cr=0 lf=300'
+        if ($PSVersionTable.PSVersion.Major -ge 6) {
+            $said | Should -BeLike "*count=$($text.Length) *"
+        }
+        else {
+            # With or without the three bytes of a byte order mark (see the test above).
+            ($said -like "*count=$($text.Length) *") -or ($said -like "*count=$($text.Length + 3) first=``[ef bb bf *") | Should -BeTrue -Because "the program reported: $said"
+        }
     }
 
     It 'does not wait for a program that never reads its input' {
@@ -158,23 +176,25 @@ Describe 'Invoke-WslHelper' {
         $script:Sent.ArgumentList | Should -Be @('--exec', 'sh', '-s')
     }
 
-    It 'sends the request and its values as the first line, each between single quotes, then the script' {
+    It 'sends a line that does nothing, then the request and its values on one line, each between single quotes, then the script' {
         Invoke-TestHelper -Verb 'inspect' -Argument @('team', 'linux-host.example.org', '22', 'you', 'C:\Users\you\Contoso\Team Site - Documents') | Out-Null
         $lines = $script:Sent.InputText -split "`n"
-        $lines[0] | Should -BeExactly "set -- 'inspect' 'team' 'linux-host.example.org' '22' 'you' 'C:\Users\you\Contoso\Team Site - Documents'"
-        $lines[1] | Should -BeExactly '#!/bin/sh'
+        # The first line is the one a byte order mark may get stuck to (see Get-WslHelperInput).
+        $lines[0] | Should -BeExactly ': 2>/dev/null'
+        $lines[1] | Should -BeExactly "set -- 'inspect' 'team' 'linux-host.example.org' '22' 'you' 'C:\Users\you\Contoso\Team Site - Documents'"
+        $lines[2] | Should -BeExactly '#!/bin/sh'
         $script:Sent.InputText | Should -Not -Match "`r"
         $script:Sent.InputText.TrimEnd("`n") | Should -BeLike '*exit "$?"'
     }
 
     It 'quotes a single quote inside a value so that the shell reads it as part of the value' {
         Invoke-TestHelper -Verb 'inspect' -Argument @("it's here") | Out-Null
-        ($script:Sent.InputText -split "`n")[0] | Should -BeExactly "set -- 'inspect' 'it'\''s here'"
+        ($script:Sent.InputText -split "`n")[1] | Should -BeExactly "set -- 'inspect' 'it'\''s here'"
     }
 
     It 'keeps an empty value as a value' {
         Invoke-TestHelper -Verb 'key' -Argument @('') | Out-Null
-        ($script:Sent.InputText -split "`n")[0] | Should -BeExactly "set -- 'key' ''"
+        ($script:Sent.InputText -split "`n")[1] | Should -BeExactly "set -- 'key' ''"
     }
 
     It 'refuses a value with <Case> in it, and starts nothing' -ForEach @(

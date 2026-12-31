@@ -4,6 +4,8 @@
 # The Windows side feeds this file to "sh -s", after one line that sets the request and
 # its values (set -- <request> <values>), and reads the lines that start with @@ as
 # name=value results. Nothing but that fixed command crosses wsl.exe's command line.
+# (Before the "set" line comes one that does nothing, ": 2>/dev/null". It takes the blow
+# if Windows put a byte order mark at the very start of what it sent.)
 #
 # The script keeps one folder per configuration under ~/.config/onedrive-pinned-sync,
 # holding that configuration's SSH key and the accepted identity of its Linux host. It
