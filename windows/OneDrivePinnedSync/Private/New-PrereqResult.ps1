@@ -9,7 +9,9 @@ function New-PrereqResult {
         [AllowNull()] [AllowEmptyCollection()] [string[]] $Detail,
         [string] $Fix = '',
         # Values in Detail or Fix that identify this computer or its owner (paths, host names).
-        [AllowNull()] [AllowEmptyCollection()] [string[]] $Sensitive
+        [AllowNull()] [AllowEmptyCollection()] [string[]] $Sensitive,
+        # The configuration the check is about; empty for a check of the computer itself.
+        [AllowEmptyString()] [string] $Configuration = ''
     )
 
     if (-not $script:PrereqCatalog.Contains($Id)) {
@@ -17,11 +19,12 @@ function New-PrereqResult {
     }
 
     return [pscustomobject]@{
-        Id        = $Id
-        Name      = [string]$script:PrereqCatalog[$Id]
-        Status    = $Status
-        Detail    = @($Detail | Where-Object { $_ })
-        Fix       = $Fix
-        Sensitive = @($Sensitive | Where-Object { $_ })
+        Id            = $Id
+        Name          = [string]$script:PrereqCatalog[$Id]
+        Configuration = $Configuration
+        Status        = $Status
+        Detail        = @($Detail | Where-Object { $_ })
+        Fix           = $Fix
+        Sensitive     = @($Sensitive | Where-Object { $_ })
     }
 }

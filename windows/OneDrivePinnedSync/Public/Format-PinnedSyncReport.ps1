@@ -8,8 +8,9 @@ function Format-PinnedSyncReport {
 
     .PARAMETER Redact
     Replaces values that identify this computer or its owner (folder paths, host names,
-    the Windows user and computer names) with <redacted>, for a report you intend to
-    share. Read the result before posting it anyway.
+    account names, the names of your configurations, the Windows user and computer names)
+    with <redacted>, for a report you intend to share. Read the result before posting it
+    anyway.
 
     .OUTPUTS
     The report, one string per line.
@@ -47,11 +48,21 @@ function Format-PinnedSyncReport {
         $indent = ' ' * 10
 
         $lines = New-Object -TypeName 'System.Collections.Generic.List[string]'
-        $lines.Add('onedrive-pinned-sync prerequisite check (read-only: nothing on this computer is changed)')
+        $lines.Add('onedrive-pinned-sync check (read-only: nothing is changed on this computer or on the Linux host)')
         $lines.Add('')
+        $lines.Add('This computer')
 
         $tally = @{ 'OK' = 0; 'Warning' = 0; 'ActionNeeded' = 0; 'Blocked' = 0; 'Skipped' = 0 }
+        $section = ''
         foreach ($item in $all) {
+            # The checks of each configuration follow those of the computer, under a heading.
+            $configuration = [string](Get-PropertyValue $item 'Configuration' '')
+            if ($configuration -ne $section) {
+                $section = $configuration
+                $lines.Add('')
+                $lines.Add("Configuration: $configuration")
+            }
+
             $status = [string]$item.Status
             $tally[$status]++
             $lines.Add("$($label[$status]) $($item.Name)")
@@ -65,7 +76,7 @@ function Format-PinnedSyncReport {
             $lines.Add('Result: blocked. This computer cannot run onedrive-pinned-sync as it is set up.')
         }
         elseif ($tally['ActionNeeded'] -gt 0) {
-            $lines.Add('Result: not ready. Work through the items marked ACTION, then run the check again.')
+            $lines.Add('Result: not ready. Work through the items marked ACTION from the top, then run the check again.')
         }
         else {
             $lines.Add('Result: ready.')
@@ -77,6 +88,9 @@ function Format-PinnedSyncReport {
         $secrets = New-Object -TypeName 'System.Collections.Generic.List[string]'
         foreach ($item in $all) {
             foreach ($value in @($item.Sensitive)) { if ($value) { $secrets.Add([string]$value) } }
+            # A configuration is often named after the folder it copies.
+            $configuration = [string](Get-PropertyValue $item 'Configuration' '')
+            if ($configuration) { $secrets.Add($configuration) }
         }
         foreach ($value in @($env:USERPROFILE, $env:USERNAME, $env:COMPUTERNAME, $env:USERDOMAIN)) {
             if ($value) { $secrets.Add([string]$value) }

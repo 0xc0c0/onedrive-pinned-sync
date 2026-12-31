@@ -25,7 +25,13 @@ jobs:
         run: sh build/check-hygiene.sh --tracked --history
 
       - name: Shell lint
-        run: shellcheck build/check-hygiene.sh .githooks/pre-commit .githooks/commit-msg tests/check-hygiene.test.sh
+        run: >
+          shellcheck
+          build/check-hygiene.sh
+          .githooks/pre-commit
+          .githooks/commit-msg
+          tests/check-hygiene.test.sh
+          windows/OneDrivePinnedSync/Resources/pinned-sync-wsl.sh
 
       - name: Hygiene check tests
         run: sh tests/check-hygiene.test.sh
@@ -54,3 +60,67 @@ jobs:
 
       - name: Test
         run: ./build/Invoke-Tests.ps1
+
+  # The work that happens inside WSL is a shell script, and what it talks to is an SSH
+  # server. Both can be had on Linux without Windows: the tests start an SSH server of
+  # their own on localhost, as the runner's account, and run the whole setup against it.
+  linux:
+    name: Setup against a real SSH server (Linux)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      # zsh and busybox are there because the commands shown for the Linux host are
+      # pasted, in the tests, into every shell a person is likely to use.
+      - name: Install an SSH server, rsync and the shells
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends openssh-server rsync zsh
+          command -v busybox >/dev/null || sudo apt-get install -y --no-install-recommends busybox-static
+          command -v shellcheck >/dev/null || sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: Install Pester
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module -Name Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99 -Scope CurrentUser -Force -SkipPublisherCheck
+
+      - name: Test
+        env:
+          # A missing tool is an error here, not a reason to skip.
+          PINNED_SYNC_REQUIRE_LAB: '1'
+        run: ./build/Invoke-Tests.ps1
+
+  # What only Windows can show: that a request, its values and the script get into a
+  # Linux distribution through wsl.exe, and that the answer and the exit code get back.
+  wsl:
+    name: Calls into WSL (${{ matrix.shell }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # A third-party action. This job has read-only access to the repository and no secrets.
+      - uses: Vampire/setup-wsl@v7
+        with:
+          distribution: Ubuntu-24.04
+          additional-packages: rsync openssh-client
+
+      - name: Install Pester
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module -Name Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99 -Scope CurrentUser -Force -SkipPublisherCheck
+
+      - name: Test
+        env:
+          PINNED_SYNC_WSL_TESTS: '1'
+        run: ./build/Invoke-Tests.ps1 -Path tests/Wsl.Tests.ps1

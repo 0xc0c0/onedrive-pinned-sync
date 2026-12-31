@@ -12,21 +12,39 @@ $script:CloudAttribute = @{
     RecallOnDataAccess = 0x00400000
 }
 
-# Every prerequisite check, in the order it is reported.
+# The layout of the settings file. It goes up when the layout changes.
+$script:ConfigVersion = 1
+
+# Every check, in the order it is reported. The first group is about this computer and is
+# reported once; the second group is reported for each configuration.
 $script:PrereqCatalog = [ordered]@{
     'os'               = 'Windows version'
     'powershell'       = 'PowerShell'
     'script-policy'    = 'Script execution policy'
     'onedrive-client'  = 'OneDrive client'
     'synced-locations' = 'OneDrive synced locations'
-    'config'           = 'Config file'
-    'source-folder'    = 'Source folder'
-    'pinned-files'     = 'Files kept on this device'
     'wsl'              = 'WSL and a Linux distribution'
     'wsl-tools'        = 'rsync and SSH inside WSL'
+    'config'           = 'Configurations'
+    'source-folder'    = 'Source folder'
+    'pinned-files'     = 'Files kept on this device'
     'wsl-source'       = 'Source folder visible from WSL'
     'remote-host'      = 'Linux host reachable'
+    'ssh-setup'        = 'SSH key and host identity inside WSL'
+    'ssh-login'        = 'Sign-in to the Linux host'
 }
+$script:SystemCheck = @('os', 'powershell', 'script-policy', 'onedrive-client', 'synced-locations', 'wsl', 'wsl-tools', 'config')
+$script:ConfigurationCheck = @('source-folder', 'pinned-files', 'wsl-source', 'remote-host', 'ssh-setup', 'ssh-login')
+
+# What the push needs inside the Linux distribution.
+$script:WslTool = @('rsync', 'ssh', 'ssh-keygen', 'ssh-keyscan')
+
+# Distributions that other products register for their own use. They are not offered.
+$script:InternalDistributionPattern = '^(docker-desktop(-data)?|rancher-desktop(-data)?|podman-.*)$'
+
+# The script that does the work inside the Linux distribution (see Private/WslHelper.ps1).
+$script:ModuleRoot = $PSScriptRoot
+$script:WslHelperText = ''
 
 # Names that OneDrive itself does not sync. They are skipped by the check and by the push.
 $script:DefaultExclude = @('~$*', '*.tmp', 'desktop.ini', 'Thumbs.db')
@@ -38,4 +56,9 @@ foreach ($file in @($privateFiles) + @($publicFiles)) {
     . $file.FullName
 }
 
-Export-ModuleMember -Function @($publicFiles | ForEach-Object { $_.BaseName })
+# What the module offers to the outside is decided by FunctionsToExport in the manifest
+# (OneDrivePinnedSync.psd1): one entry for each file in Public. There is deliberately no
+# call here that exports by name as well: PSScriptAnalyzer 1.25 fails now and then on a
+# module file that has one (several of its rules look that command up at the same time),
+# and a lint that fails at random is worse than none. tests/Module.Tests.ps1 checks that
+# the manifest and the Public folder agree.

@@ -2,11 +2,10 @@ BeforeAll {
     $repoRoot = Split-Path -Parent $PSScriptRoot
     $modulePath = Join-Path -Path (Join-Path -Path (Join-Path -Path $repoRoot -ChildPath 'windows') -ChildPath 'OneDrivePinnedSync') -ChildPath 'OneDrivePinnedSync.psd1'
     Import-Module -Name $modulePath -Force
-    $script:BootstrapPath = Join-Path -Path (Join-Path -Path $repoRoot -ChildPath 'windows') -ChildPath 'bootstrap.ps1'
 
     function New-TestResult {
-        param([string] $Id, [string] $Status, [string[]] $Detail = @(), [string] $Fix = '', [string[]] $Sensitive = @())
-        [pscustomobject]@{ Id = $Id; Name = "Check $Id"; Status = $Status; Detail = $Detail; Fix = $Fix; Sensitive = $Sensitive }
+        param([string] $Id, [string] $Status, [string[]] $Detail = @(), [string] $Fix = '', [string[]] $Sensitive = @(), [string] $Configuration = '')
+        [pscustomobject]@{ Id = $Id; Name = "Check $Id"; Configuration = $Configuration; Status = $Status; Detail = $Detail; Fix = $Fix; Sensitive = $Sensitive }
     }
 }
 
@@ -45,6 +44,33 @@ Describe 'Format-PinnedSyncReport' {
         ($lines -join "`n") | Should -BeLike '*Summary: 2 OK*'
     }
 
+    It 'puts the checks of the computer first, then each configuration under its own heading' {
+        $lines = @(Format-PinnedSyncReport -Result @(
+                New-TestResult 'a' 'OK'
+                New-TestResult 'b' 'OK'
+                New-TestResult 'c' 'OK' -Configuration 'team'
+                New-TestResult 'd' 'ActionNeeded' -Configuration 'team'
+                New-TestResult 'e' 'OK' -Configuration 'notes'
+            ))
+        $text = $lines -join "`n"
+        $text | Should -BeLike '*This computer*Check a*Check b*Configuration: team*Check c*Check d*Configuration: notes*Check e*Summary:*'
+        @($lines | Where-Object { $_ -like 'Configuration: *' }).Count | Should -Be 2
+    }
+
+    It 'has no configuration heading when there are only checks of the computer' {
+        $lines = @(Format-PinnedSyncReport -Result @(New-TestResult 'a' 'OK'; New-TestResult 'b' 'Skipped'))
+        @($lines | Where-Object { $_ -like 'Configuration: *' }).Count | Should -Be 0
+    }
+
+    It 'accepts results that say nothing about a configuration' {
+        $bare = [pscustomobject]@{ Id = 'a'; Name = 'Check a'; Status = 'OK'; Detail = @('Fine.'); Fix = ''; Sensitive = @() }
+        (@(Format-PinnedSyncReport -Result @($bare)) -join "`n") | Should -BeLike '*`[  OK   `] Check a*Fine.*'
+    }
+
+    It 'says that nothing is changed, here or on the Linux host' {
+        @(Format-PinnedSyncReport -Result @(New-TestResult 'a' 'OK'))[0] | Should -BeLike '*nothing is changed on this computer or on the Linux host*'
+    }
+
     It 'leaves values in place unless asked to redact' {
         $results = @(New-TestResult 'a' 'OK' 'Loaded D:\Private\Area\config.json.' '' 'D:\Private\Area\config.json')
         (@(Format-PinnedSyncReport -Result $results) -join "`n") | Should -BeLike '*D:\Private\Area\config.json*'
@@ -63,19 +89,15 @@ Describe 'Format-PinnedSyncReport' {
         $text | Should -BeLike '*<redacted>*'
         $text | Should -BeLike '*online-only*'
     }
-}
 
-Describe 'bootstrap.ps1' {
-    It 'runs to the end on this computer and reports a result' {
-        $shell = (Get-Process -Id $PID).Path
-        $config = Join-Path -Path $TestDrive -ChildPath 'no-such-config.json'
-        $output = @(& $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script:BootstrapPath -ConfigPath $config 2>&1)
-        $code = $LASTEXITCODE
-        $text = $output -join "`n"
-
-        $text | Should -BeLike '*prerequisite check*'
-        $text | Should -BeLike '*Summary:*'
-        $text | Should -BeLike '*Result:*'
-        $code | Should -BeIn @(0, 1, 2)
+    It 'hides the names of configurations too, wherever they appear' {
+        $results = @(
+            New-TestResult 'a' 'OK' '1 configuration(s) to check: secret-project.' '' 'secret-project'
+            New-TestResult 'b' 'ActionNeeded' 'SSH has not been set up for this configuration yet.' 'Run:  pinned-sync ssh secret-project' -Configuration 'secret-project'
+        )
+        $text = @(Format-PinnedSyncReport -Result $results -Redact) -join "`n"
+        $text | Should -Not -BeLike '*secret-project*'
+        $text | Should -BeLike '*Configuration: <redacted>*'
+        $text | Should -BeLike '*pinned-sync ssh <redacted>*'
     }
 }

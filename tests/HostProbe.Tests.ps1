@@ -33,15 +33,25 @@ switch ($Mode) {
     'fail' { [Console]::Out.WriteLine('to output'); [Console]::Error.WriteLine('to error'); exit 3 }
     'env' { [Console]::Out.WriteLine("value=$env:PINNED_SYNC_TEST_VALUE"); exit 0 }
     'input' { $line = [Console]::In.ReadLine(); [Console]::Out.WriteLine("read=[$line]"); exit 0 }
+    'bytes' {
+        $stream = [Console]::OpenStandardInput()
+        $buffer = New-Object -TypeName byte[] -ArgumentList 65536
+        $all = New-Object -TypeName System.IO.MemoryStream
+        while (($count = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) { $all.Write($buffer, 0, $count) }
+        $bytes = $all.ToArray()
+        $first = @($bytes | Select-Object -First 4 | ForEach-Object { $_.ToString('x2') }) -join ' '
+        [Console]::Out.WriteLine("count=$($bytes.Length) first=[$first] cr=$(@($bytes | Where-Object { $_ -eq 13 }).Count) lf=$(@($bytes | Where-Object { $_ -eq 10 }).Count)")
+        exit 0
+    }
     'sleep' { Start-Sleep -Seconds 60; exit 0 }
 }
 '@
 
         function Invoke-Helper {
-            param([string[]] $HelperArguments, [hashtable] $Environment = @{}, [int] $TimeoutSeconds = 60)
+            param([string[]] $HelperArguments, [hashtable] $Environment = @{}, [int] $TimeoutSeconds = 60, [string] $InputText = '')
             $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script:Helper) + $HelperArguments
-            InModuleScope OneDrivePinnedSync -Parameters @{ Shell = $script:Shell; Arguments = $arguments; Environment = $Environment; Timeout = $TimeoutSeconds } {
-                Invoke-NativeCommand -FilePath $Shell -ArgumentList $Arguments -Environment $Environment -TimeoutSeconds $Timeout
+            InModuleScope OneDrivePinnedSync -Parameters @{ Shell = $script:Shell; Arguments = $arguments; Environment = $Environment; Timeout = $TimeoutSeconds; InputText = $InputText } {
+                Invoke-NativeCommand -FilePath $Shell -ArgumentList $Arguments -Environment $Environment -InputText $InputText -TimeoutSeconds $Timeout
             }
         }
     }
@@ -72,6 +82,35 @@ switch ($Mode) {
         $result.Output | Should -Contain 'read=[]'
     }
 
+    It 'hands the program the input text, then the end of input' {
+        $result = Invoke-Helper -HelperArguments @('input') -InputText "first line`nsecond line`n"
+        $result.TimedOut | Should -BeFalse
+        $result.Output | Should -Contain 'read=[first line]'
+    }
+
+    It 'sends the input as plain UTF-8, byte for byte: no byte order mark, no changed line ends' {
+        # 'e' with an acute accent is two bytes in UTF-8, so 9 characters make 10 bytes.
+        $text = "#!/bin/sh`n" + [char]0xE9 + "`n" + ('x' * 5) + "`n"
+        $result = Invoke-Helper -HelperArguments @('bytes') -InputText $text
+        $result.ExitCode | Should -Be 0
+        $result.Output | Should -Contain 'count=19 first=[23 21 2f 62] cr=0 lf=3'
+    }
+
+    It 'delivers input much larger than a pipe holds' {
+        $text = ('0123456789abcdef' * 64 + "`n") * 300
+        $result = Invoke-Helper -HelperArguments @('bytes') -InputText $text
+        $result.TimedOut | Should -BeFalse
+        ($result.Output -join ' ') | Should -BeLike "*count=$($text.Length) *"
+    }
+
+    It 'does not wait for a program that never reads its input' {
+        $started = Get-Date
+        $result = Invoke-Helper -HelperArguments @('sleep') -TimeoutSeconds 3 -InputText (('0123456789abcdef' * 64 + "`n") * 2000)
+        $elapsed = ((Get-Date) - $started).TotalSeconds
+        $result.TimedOut | Should -BeTrue
+        $elapsed | Should -BeLessThan 30
+    }
+
     It 'stops a program that runs past the time limit' {
         $started = Get-Date
         $result = Invoke-Helper -HelperArguments @('sleep') -TimeoutSeconds 3
@@ -88,5 +127,99 @@ switch ($Mode) {
         $result.ExitCode | Should -Be -1
         $result.TimedOut | Should -BeFalse
         ($result.Output -join ' ') | Should -BeLike '*Could not start*'
+    }
+}
+
+Describe 'Invoke-WslHelper' {
+    BeforeEach {
+        $script:Sent = $null
+        $script:Answer = [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Output = @() }
+        Mock -ModuleName OneDrivePinnedSync -CommandName Invoke-Wsl -MockWith {
+            $script:Sent = [pscustomobject]@{ ArgumentList = @($ArgumentList); InputText = $InputText; TimeoutSeconds = $TimeoutSeconds }
+            return $script:Answer
+        }
+
+        function Invoke-TestHelper {
+            param([string] $Distribution = 'Ubuntu', [string] $Verb = 'probe', [string[]] $Argument = @())
+            InModuleScope OneDrivePinnedSync -Parameters @{ Distribution = $Distribution; Verb = $Verb; Argument = $Argument } {
+                Invoke-WslHelper -Distribution $Distribution -Verb $Verb -Argument $Argument -TimeoutSeconds 30
+            }
+        }
+    }
+
+    It 'puts only fixed words on the command line of wsl.exe' {
+        Invoke-TestHelper -Verb 'inspect' -Argument @('team', 'linux-host.example.org', '22', 'you', 'C:\Users\you\Contoso\Team Site - Documents') | Out-Null
+        $script:Sent.ArgumentList | Should -Be @('--distribution', 'Ubuntu', '--exec', 'sh', '-s')
+        $script:Sent.TimeoutSeconds | Should -Be 30
+    }
+
+    It 'leaves the choice of distribution to WSL when none is named' {
+        Invoke-TestHelper -Distribution '' | Out-Null
+        $script:Sent.ArgumentList | Should -Be @('--exec', 'sh', '-s')
+    }
+
+    It 'sends the request and its values as the first line, each between single quotes, then the script' {
+        Invoke-TestHelper -Verb 'inspect' -Argument @('team', 'linux-host.example.org', '22', 'you', 'C:\Users\you\Contoso\Team Site - Documents') | Out-Null
+        $lines = $script:Sent.InputText -split "`n"
+        $lines[0] | Should -BeExactly "set -- 'inspect' 'team' 'linux-host.example.org' '22' 'you' 'C:\Users\you\Contoso\Team Site - Documents'"
+        $lines[1] | Should -BeExactly '#!/bin/sh'
+        $script:Sent.InputText | Should -Not -Match "`r"
+        $script:Sent.InputText.TrimEnd("`n") | Should -BeLike '*exit "$?"'
+    }
+
+    It 'quotes a single quote inside a value so that the shell reads it as part of the value' {
+        Invoke-TestHelper -Verb 'inspect' -Argument @("it's here") | Out-Null
+        ($script:Sent.InputText -split "`n")[0] | Should -BeExactly "set -- 'inspect' 'it'\''s here'"
+    }
+
+    It 'keeps an empty value as a value' {
+        Invoke-TestHelper -Verb 'key' -Argument @('') | Out-Null
+        ($script:Sent.InputText -split "`n")[0] | Should -BeExactly "set -- 'key' ''"
+    }
+
+    It 'refuses a value with <Case> in it, and starts nothing' -ForEach @(
+        @{ Case = 'a line break'; Value = "team`nrm -rf ~" }
+        @{ Case = 'a carriage return'; Value = "team`r" }
+        @{ Case = 'a NUL character'; Value = "team$([char]0)" }
+    ) {
+        { Invoke-TestHelper -Verb 'key' -Argument @($Value) } | Should -Throw -ExpectedMessage '*control character*'
+        $script:Sent | Should -BeNullOrEmpty
+    }
+
+    It 'sorts the answer into named values, and keeps the other lines apart' {
+        $script:Answer = [pscustomobject]@{
+            ExitCode = 3
+            TimedOut = $false
+            Output   = @('@@tool=rsync', 'a line from somewhere else', '@@tool=ssh', '@@detail=a = b', '@@empty=', '@@Not=a value')
+        }
+        $run = Invoke-TestHelper
+        $run.ExitCode | Should -Be 3
+        $run.TimedOut | Should -BeFalse
+        $run.Values['tool'] | Should -Be @('rsync', 'ssh')
+        $run.Values['detail'] | Should -Be @('a = b')
+        $run.Values['empty'] | Should -Be @('')
+        $run.Other | Should -Be @('a line from somewhere else', '@@Not=a value')
+    }
+
+    It 'reports a request that ran out of time' {
+        $script:Answer = [pscustomobject]@{ ExitCode = -2; TimedOut = $true; Output = @() }
+        $run = Invoke-TestHelper
+        $run.TimedOut | Should -BeTrue
+        $run.Values.Count | Should -Be 0
+    }
+}
+
+Describe 'Get-UsableDistribution' {
+    It 'puts the default first and leaves out what cannot be used' {
+        Mock -ModuleName OneDrivePinnedSync -CommandName Get-WslDistribution -MockWith {
+            [pscustomobject]@{ Name = 'Debian'; IsDefault = $false }
+            [pscustomobject]@{ Name = 'docker-desktop'; IsDefault = $false }
+            [pscustomobject]@{ Name = 'Ubuntu-24.04'; IsDefault = $true }
+            [pscustomobject]@{ Name = 'rancher-desktop-data'; IsDefault = $false }
+            [pscustomobject]@{ Name = 'odd name'; IsDefault = $false }
+            [pscustomobject]@{ Name = 'podman-machine-default'; IsDefault = $false }
+        }
+        $names = @(InModuleScope OneDrivePinnedSync { Get-UsableDistribution } | ForEach-Object { $_.Name })
+        $names | Should -Be @('Ubuntu-24.04', 'Debian')
     }
 }

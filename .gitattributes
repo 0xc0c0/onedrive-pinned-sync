@@ -4,6 +4,9 @@
 *.sh text eol=lf
 .githooks/* text eol=lf
 
+# Batch files need Windows line endings to work reliably.
+*.cmd text eol=crlf
+
 *.ps1 text
 *.psm1 text
 *.psd1 text

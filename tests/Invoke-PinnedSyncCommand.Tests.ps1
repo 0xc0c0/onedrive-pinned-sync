@@ -1,0 +1,194 @@
+BeforeAll {
+    . (Join-Path -Path $PSScriptRoot -ChildPath 'TestHelpers.ps1')
+    Import-TestModule
+    $script:WindowsFolder = Join-Path -Path (Split-Path -Parent $PSScriptRoot) -ChildPath 'windows'
+    $script:EntryScript = Join-Path -Path $script:WindowsFolder -ChildPath 'pinned-sync.ps1'
+    $script:Starter = Join-Path -Path $script:WindowsFolder -ChildPath 'pinned-sync.cmd'
+    $script:OnWindows = ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)
+}
+
+Describe 'Invoke-PinnedSyncCommand' {
+    BeforeEach {
+        $script:ConfigPath = Join-Path -Path $TestDrive -ChildPath ("cli-{0}.json" -f [guid]::NewGuid().ToString('N'))
+        $script:Calls = New-Object -TypeName 'System.Collections.Generic.List[string]'
+        $script:SshWorks = $true
+        $script:CheckStatuses = @('OK')
+
+        Mock -ModuleName OneDrivePinnedSync -CommandName Add-PinnedSyncConfiguration -MockWith { $script:Calls.Add('add') }
+        Mock -ModuleName OneDrivePinnedSync -CommandName Edit-PinnedSyncConfiguration -MockWith { $script:Calls.Add("edit $Name") }
+        Mock -ModuleName OneDrivePinnedSync -CommandName Remove-PinnedSyncConfiguration -MockWith { $script:Calls.Add("remove $Name"); return $true }
+        Mock -ModuleName OneDrivePinnedSync -CommandName Initialize-PinnedSyncSsh -MockWith { $script:Calls.Add("ssh $Name"); return $script:SshWorks }
+        Mock -ModuleName OneDrivePinnedSync -CommandName Get-PinnedSyncPrerequisite -MockWith {
+            $script:Calls.Add("check $Name".Trim())
+            foreach ($status in $script:CheckStatuses) {
+                [pscustomobject]@{ Id = 'os'; Name = 'Windows version'; Configuration = ''; Status = $status; Detail = @('C:\Users\you'); Fix = ''; Sensitive = @('C:\Users\you') }
+            }
+        }
+        Use-ScriptedConsole
+    }
+
+    It 'shows the commands for help, and when no command is given' {
+        Invoke-PinnedSyncCommand -Command 'help' | Should -Be 0
+        Invoke-PinnedSyncCommand | Should -Be 0
+        $text = Get-ShownText
+        foreach ($command in 'add', 'list', 'edit', 'ssh', 'check', 'remove') {
+            $text | Should -BeLike "*pinned-sync $command*"
+        }
+        $text | Should -BeLike '*not by editing the settings file*'
+    }
+
+    It 'says so, shows the commands and fails for a command that does not exist' {
+        Invoke-PinnedSyncCommand -Command 'sync-everything' | Should -Be 1
+        Get-ShownText | Should -BeLike "*There is no command 'sync-everything'.*pinned-sync add*"
+    }
+
+    It 'takes the command whatever the capitals' {
+        Invoke-PinnedSyncCommand -Command 'ADD' | Should -Be 0
+        $script:Calls | Should -Be @('add')
+    }
+
+    Context 'list' {
+        It 'says how to start when there are no configurations' {
+            Invoke-PinnedSyncCommand -Command 'list' -ConfigPath $script:ConfigPath | Should -Be 0
+            Get-ShownText | Should -BeLike '*no configurations yet*pinned-sync add*'
+        }
+
+        It 'shows each configuration: what it copies, where to, and its SSH state' {
+            Save-TestConfiguration -Path $script:ConfigPath -Configuration @(
+                New-TestConfiguration -Name 'team' -WslDistribution 'Ubuntu'
+                New-TestConfiguration -Name 'shared' -RemotePath '/srv/copies/shared' -RemotePort 2222 -Exclude @()
+            )
+            Invoke-PinnedSyncCommand -Command 'list' -ConfigPath $script:ConfigPath | Should -Be 0
+            $text = Get-ShownText
+            $text | Should -BeLike '*2 configuration(s)*'
+            $text | Should -BeLike "*team*copies from   C:\Users\you\Contoso\Team Site - Documents*you@linux-host.example.org:pinned-sync/team   (SSH port 22; inside the home folder there)*runs in the Linux distribution 'Ubuntu'*"
+            $text | Should -BeLike '*shared*you@linux-host.example.org:/srv/copies/shared   (SSH port 2222; a full path)*skipping      nothing*SSH not set up yet*'
+        }
+    }
+
+    Context 'commands about one configuration' {
+        BeforeEach {
+            Save-TestConfiguration -Path $script:ConfigPath -Configuration @(
+                New-TestConfiguration -Name 'team'
+                New-TestConfiguration -Name 'notes' -RemotePath 'pinned-sync/notes'
+            )
+        }
+
+        It 'runs <Command> for the named configuration' -ForEach @(
+            @{ Command = 'edit' }
+            @{ Command = 'ssh' }
+            @{ Command = 'remove' }
+        ) {
+            Invoke-PinnedSyncCommand -Command $Command -Name 'NOTES' -ConfigPath $script:ConfigPath | Should -Be 0
+            $script:Calls | Should -Be @("$Command notes")
+        }
+
+        It 'asks which configuration when no name is given and there are several' {
+            Use-ScriptedConsole -Answer '2'
+            Invoke-PinnedSyncCommand -Command 'ssh' -ConfigPath $script:ConfigPath | Should -Be 0
+            $script:Calls | Should -Be @('ssh notes')
+        }
+
+        It 'fails, naming the configurations, for a name that does not exist' {
+            Invoke-PinnedSyncCommand -Command 'edit' -Name 'nope' -ConfigPath $script:ConfigPath | Should -Be 1
+            Get-ShownText | Should -BeLike '*Could not finish:*team, notes*'
+            $script:Calls.Count | Should -Be 0
+        }
+
+        It 'fails when SSH setup did not get to a working sign-in' {
+            $script:SshWorks = $false
+            Invoke-PinnedSyncCommand -Command 'ssh' -Name 'team' -ConfigPath $script:ConfigPath | Should -Be 1
+        }
+
+        It 'reports a cancelled command as stopped, not as an error' {
+            Mock -ModuleName OneDrivePinnedSync -CommandName Remove-PinnedSyncConfiguration -MockWith {
+                throw (New-Object -TypeName System.OperationCanceledException -ArgumentList 'Nothing was removed.')
+            }
+            Invoke-PinnedSyncCommand -Command 'remove' -Name 'team' -ConfigPath $script:ConfigPath | Should -Be 1
+            Get-ShownText | Should -BeLike '*Stopped. Nothing was removed.*'
+            Get-ShownText | Should -Not -BeLike '*Could not finish*'
+        }
+    }
+
+    Context 'check' {
+        It 'exits with <Code> when the statuses are <Statuses>' -ForEach @(
+            @{ Statuses = @('OK', 'Warning', 'Skipped'); Code = 0 }
+            @{ Statuses = @('OK', 'ActionNeeded'); Code = 1 }
+            @{ Statuses = @('ActionNeeded', 'Blocked'); Code = 2 }
+        ) {
+            $script:CheckStatuses = $Statuses
+            Invoke-PinnedSyncCommand -Command 'check' -ConfigPath $script:ConfigPath | Should -Be $Code
+            Get-ShownText | Should -BeLike '*Summary:*Result:*'
+        }
+
+        It 'checks everything without a name, and one configuration with a name' {
+            Invoke-PinnedSyncCommand -Command 'check' -ConfigPath $script:ConfigPath | Out-Null
+            Invoke-PinnedSyncCommand -Command 'check' -Name 'team' -ConfigPath $script:ConfigPath | Out-Null
+            $script:Calls | Should -Be @('check', 'check team')
+        }
+
+        It 'hides what identifies this computer when asked to redact' {
+            Invoke-PinnedSyncCommand -Command 'check' -ConfigPath $script:ConfigPath -Redact | Out-Null
+            Get-ShownText | Should -Not -BeLike '*C:\Users\you*'
+            Get-ShownText | Should -BeLike '*<redacted>*'
+        }
+
+        It 'writes the results as JSON when asked' {
+            Invoke-PinnedSyncCommand -Command 'check' -ConfigPath $script:ConfigPath -AsJson | Should -Be 0
+            $data = (Get-ShownText) | ConvertFrom-Json
+            $data.Id | Should -Be 'os'
+            $data.Status | Should -Be 'OK'
+            @($data.PSObject.Properties.Name) | Should -Not -Contain 'Sensitive'
+        }
+    }
+}
+
+Describe 'The pinned-sync script' {
+    BeforeAll {
+        $script:Shell = (Get-Process -Id $PID).Path
+        function Invoke-EntryScript {
+            param([string[]] $Arguments)
+            $output = @(& $script:Shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script:EntryScript @Arguments 2>&1)
+            return [pscustomobject]@{ Code = $LASTEXITCODE; Text = ($output -join "`n") }
+        }
+    }
+
+    It 'shows the commands and succeeds for help' {
+        $run = Invoke-EntryScript -Arguments @('help')
+        $run.Code | Should -Be 0
+        $run.Text | Should -BeLike '*pinned-sync add*pinned-sync check*'
+    }
+
+    It 'lists nothing, and succeeds, before any configuration exists' {
+        $run = Invoke-EntryScript -Arguments @('list', '-ConfigPath', (Join-Path -Path $TestDrive -ChildPath 'none.json'))
+        $run.Code | Should -Be 0
+        $run.Text | Should -BeLike '*no configurations yet*'
+    }
+
+    It 'runs the check to the end on this computer and reports a result' {
+        $run = Invoke-EntryScript -Arguments @('check', '-ConfigPath', (Join-Path -Path $TestDrive -ChildPath 'none.json'))
+        $run.Text | Should -BeLike '*This computer*Summary:*Result:*'
+        $run.Code | Should -BeIn @(1, 2)
+    }
+
+    It 'fails for a command that does not exist' {
+        (Invoke-EntryScript -Arguments @('nonsense')).Code | Should -Be 1
+    }
+
+    It 'stops, saving nothing, when a question cannot be asked' {
+        $config = Join-Path -Path $TestDrive -ChildPath 'unattended.json'
+        $run = Invoke-EntryScript -Arguments @('add', '-ConfigPath', $config)
+        $run.Code | Should -Be 1
+        $run.Text | Should -BeLike '*Stopped.*'
+        Test-Path -LiteralPath $config | Should -BeFalse
+    }
+
+    It 'can be started with pinned-sync.cmd, which passes the command and the exit code through' -Skip:(-not $script:OnWindows) {
+        $output = @(& $script:Starter help 2>&1)
+        $LASTEXITCODE | Should -Be 0
+        ($output -join "`n") | Should -BeLike '*pinned-sync add*'
+
+        & $script:Starter nonsense 2>&1 | Out-Null
+        $LASTEXITCODE | Should -Be 1
+    }
+}

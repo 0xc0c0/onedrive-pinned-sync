@@ -1,6 +1,7 @@
 # Thin wrappers around the host computer. Everything that reads the registry, looks at
-# processes or runs wsl.exe goes through one of these, so the checks built on top of them
-# can be tested on any machine. None of these functions changes anything.
+# processes, runs wsl.exe or touches the clipboard goes through one of these, so the logic
+# built on top of them can be tested on any machine. Only Set-ClipboardText changes
+# anything on the computer, and whatever is run through Invoke-Wsl.
 
 function Get-PropertyValue {
     [CmdletBinding()]
@@ -164,13 +165,15 @@ function ConvertTo-NativeArgument {
 
 function Invoke-NativeCommand {
     # Runs a program with no console input, collects what it prints, and gives up after a
-    # time limit instead of waiting for ever.
+    # time limit instead of waiting for ever. InputText, if given, is all the program
+    # receives on its standard input.
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param(
         [Parameter(Mandatory = $true)] [string] $FilePath,
         [AllowEmptyCollection()] [string[]] $ArgumentList = @(),
         [hashtable] $Environment = @{},
+        [AllowEmptyString()] [string] $InputText = '',
         [ValidateRange(1, 3600)] [int] $TimeoutSeconds = 90
     )
 
@@ -201,13 +204,46 @@ function Invoke-NativeCommand {
         }
     }
 
+    $inputPipe = $null
+    $inputClosed = $true
     try {
-        # Closing input means a program that asks a question gets no answer rather than waiting.
-        $process.StandardInput.Close()
         $standardOutput = $process.StandardOutput.ReadToEndAsync()
         $standardError = $process.StandardError.ReadToEndAsync()
 
-        $timedOut = -not $process.WaitForExit($TimeoutSeconds * 1000)
+        # Input goes to the pipe itself, as plain UTF-8 bytes. The text writer that .NET
+        # puts on top of the pipe is never used: on Windows PowerShell it can add a byte
+        # order mark. Closing the pipe means a program that asks a question gets no answer
+        # rather than waiting.
+        $inputPipe = $process.StandardInput.BaseStream
+        $inputClosed = $false
+        $pendingWrite = $null
+        if ($InputText -eq '') {
+            $inputPipe.Close()
+            $inputClosed = $true
+        }
+        else {
+            $bytes = (New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false).GetBytes($InputText)
+            # Written in the background: a program that stops reading must not stop this one.
+            $pendingWrite = $inputPipe.WriteAsync($bytes, 0, $bytes.Length)
+        }
+
+        $deadline = [System.DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+        $timedOut = $false
+        while (-not $process.WaitForExit(50)) {
+            if (-not $inputClosed -and $pendingWrite.IsCompleted) {
+                try {
+                    $inputPipe.Close()
+                }
+                catch {
+                    Write-Verbose "Closing the input of ${FilePath} failed: $($_.Exception.Message)"
+                }
+                $inputClosed = $true
+            }
+            if ([System.DateTime]::UtcNow -ge $deadline) {
+                $timedOut = $true
+                break
+            }
+        }
         if ($timedOut) {
             try {
                 $process.Kill()
@@ -249,6 +285,14 @@ function Invoke-NativeCommand {
         }
     }
     finally {
+        if ($null -ne $inputPipe -and -not $inputClosed) {
+            try {
+                $inputPipe.Close()
+            }
+            catch {
+                Write-Verbose "Closing the input of ${FilePath} failed: $($_.Exception.Message)"
+            }
+        }
         $process.Dispose()
     }
 }
@@ -259,8 +303,45 @@ function Invoke-Wsl {
     [OutputType([pscustomobject])]
     param(
         [Parameter(Mandatory = $true)] [string[]] $ArgumentList,
+        [AllowEmptyString()] [string] $InputText = '',
         [ValidateRange(1, 3600)] [int] $TimeoutSeconds = 90
     )
 
-    return Invoke-NativeCommand -FilePath 'wsl.exe' -ArgumentList $ArgumentList -Environment @{ WSL_UTF8 = '1' } -TimeoutSeconds $TimeoutSeconds
+    return Invoke-NativeCommand -FilePath 'wsl.exe' -ArgumentList $ArgumentList -Environment @{ WSL_UTF8 = '1' } -InputText $InputText -TimeoutSeconds $TimeoutSeconds
+}
+
+function Set-ClipboardText {
+    # Puts text on the Windows clipboard. Returns $false where there is no clipboard.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Only called after the person has agreed to it.')]
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory = $true)] [string] $Text
+    )
+
+    try {
+        Set-Clipboard -Value $Text -ErrorAction Stop
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
+
+function Get-SubfolderName {
+    # The names of the folders directly inside a folder, in name order. Links are left
+    # out, because the push does not follow them. Only the directory listing is read.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)] [string] $Path
+    )
+
+    $directory = New-Object -TypeName System.IO.DirectoryInfo -ArgumentList $Path
+    $names = @(
+        foreach ($child in @($directory.GetDirectories())) {
+            if (-not (Test-IsLinkEntry -Item $child -Attributes ([int]$child.Attributes))) { $child.Name }
+        }
+    )
+    return @($names | Sort-Object)
 }
