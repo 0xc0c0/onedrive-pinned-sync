@@ -63,9 +63,10 @@ jobs:
 
   # The work that happens inside WSL is a shell script, and what it talks to is an SSH
   # server. Both can be had on Linux without Windows: the tests start an SSH server of
-  # their own on localhost, as the runner's account, and run the whole setup against it.
+  # their own on localhost, as the runner's account, and run the whole setup and real
+  # pushes against it. The runner's own python3 runs rrsync and linux/pinned-sync-verify.
   linux:
-    name: Setup against a real SSH server (Linux)
+    name: Setup and pushes against a real SSH server (Linux)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -95,10 +96,14 @@ jobs:
         run: ./build/Invoke-Tests.ps1
 
   # What only Windows can show: that a request, its values and the script get into a
-  # Linux distribution through wsl.exe, and that the answer and the exit code get back.
+  # Linux distribution through wsl.exe, and that the answer and the exit code get back;
+  # and that a push works from there: files read on the Windows drive, by PowerShell and
+  # by rsync inside the distribution. The Linux host is stood in for by an SSH server that
+  # the test starts inside the same distribution, on a port of localhost, and stops again.
   wsl:
-    name: Calls into WSL (${{ matrix.shell }})
+    name: Calls into WSL, and a push through it (${{ matrix.shell }})
     runs-on: windows-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -110,10 +115,11 @@ jobs:
       - uses: actions/checkout@v7
 
       # A third-party action. This job has read-only access to the repository and no secrets.
+      # openssh-server is there for the stand-in; python3 runs rrsync and the checker.
       - uses: Vampire/setup-wsl@v7
         with:
           distribution: Ubuntu-24.04
-          additional-packages: rsync openssh-client
+          additional-packages: rsync openssh-client openssh-server python3
 
       - name: Install Pester
         run: |
@@ -123,4 +129,6 @@ jobs:
       - name: Test
         env:
           PINNED_SYNC_WSL_TESTS: '1'
+          # A tool missing inside the distribution is an error here, not a reason to skip.
+          PINNED_SYNC_REQUIRE_LAB: '1'
         run: ./build/Invoke-Tests.ps1 -Path tests/Wsl.Tests.ps1
