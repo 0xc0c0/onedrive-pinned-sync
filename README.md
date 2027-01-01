@@ -4,9 +4,10 @@ Push a OneDrive-synced folder, such as a SharePoint document library, from a Win
 computer to a Linux host with rsync, and refuse to run unless every file in it is set to
 **Always keep on this device** and has finished downloading.
 
-> **Status: early development.** Setup works today: choosing what to copy and where to,
-> SSH inside WSL, and a check that says whether everything is ready. The push itself, the
-> Linux status command and scheduling are not written yet. See [Roadmap](#roadmap).
+> **Status: early development.** What works today: setup (what to copy and where to, SSH
+> inside WSL), a check that says whether everything is ready, the push, and a program for
+> the Linux host that checks the copy. Scheduling is not written yet. The push has had
+> little use on real libraries so far: start with `-Preview`. See [Roadmap](#roadmap).
 
 ## Why
 
@@ -20,13 +21,22 @@ online-only files) instead of real content. Copying from such a folder can fail 
 trigger a large download, or, with a mirroring copy, delete files at the destination that
 merely were not downloaded yet. So the tool checks first and stops if anything is thin.
 
+It also does not take the file system's word for what arrived. Before copying, it reads
+every file on Windows and makes a list of them with a checksum of each. The list travels
+with the copy, and on the Linux host the copy can be checked against it at any time: every
+file that should be there, with exactly that content, and nothing else.
+
 ## How the pieces fit
 
 ```
 Windows                         WSL (a Linux distribution)        Linux host
 OneDrive-synced folder   --->   rsync over SSH, with a key  --->  one folder that the
-checked: all files kept         made for this purpose             key may write into,
-on this device                                                    and nothing else
+1. checked: all files kept      made for this purpose             key may write into,
+   on this device                                                 and nothing else
+2. every file read, and
+   listed with its SHA-256      the list goes with the files ---> pinned-sync-verify
+                                                                  checks the copy
+                                                                  against the list
 ```
 
 rsync and SSH run inside WSL, which sees the Windows folder under `/mnt/c/...`. Each thing
@@ -41,7 +51,8 @@ there. You can have several.
 - WSL with a Linux distribution that has `rsync` and the OpenSSH client. If WSL is
   missing, the tool tells you the command that installs it.
 - A Linux host you can reach over SSH, with `rsync` installed. Its `rrsync` helper, which
-  comes with rsync, is what limits the key to one folder; it needs Python 3.
+  comes with rsync, is what limits the key to one folder; it needs Python 3. So does
+  `pinned-sync-verify`, the program that checks the copy there.
 
 ## Quick start
 
@@ -82,6 +93,18 @@ there. You can have several.
    ```
    .\pinned-sync.cmd check
    ```
+5. Push. The first line says what a push would do and changes nothing; the second does it:
+
+   ```
+   .\pinned-sync.cmd push team -Preview
+   .\pinned-sync.cmd push team
+   ```
+6. On the Linux host, [install `pinned-sync-verify`](#checking-the-copy-on-the-linux-host)
+   and check the copy with it:
+
+   ```
+   pinned-sync-verify ~/pinned-sync/team
+   ```
 
 Every step can be repeated. `pinned-sync ssh <name>` picks up wherever setup stopped, and
 is also how you repair a setup after a host was reinstalled.
@@ -95,11 +118,12 @@ is also how you repair a setup after a host was reinstalled.
 | `pinned-sync edit [name]`   | Change a configuration: folder, host, port, account, destination, names to skip |
 | `pinned-sync ssh [name]`    | Set up, repair or test SSH inside WSL for a configuration                 |
 | `pinned-sync check [name]`  | Report whether this computer and the configurations are ready             |
+| `pinned-sync push [name]`   | Copy the source folder to the Linux host, and check the result            |
 | `pinned-sync remove [name]` | Remove a configuration and, if you agree, its key                         |
 | `pinned-sync help`          | Show the commands                                                         |
 
 Where a name is left out and there are several configurations, the command asks which
-one. `check` without a name covers all of them.
+one. `check` and `push` without a name cover all of them, and ask nothing.
 
 Settings are changed with these commands. The settings file is written by the tool and is
 not meant to be edited by hand.
@@ -110,6 +134,208 @@ tests the sign-in with an rsync dry run. It reports each item as
 computer's policy or version prevents it) or `SKIPPED` (waiting on an earlier item). Its
 exit code is 0 when ready, 1 when action is needed and 2 when blocked. The other commands
 exit with 0 when they did what was asked and 1 when they did not.
+
+## What a push does
+
+`pinned-sync push <name>` makes the destination folder hold the files of the source
+folder. It works in a fixed order and stops at the first thing that is not right:
+
+1. **The check.** Every file in the source must be kept on this device
+   ([below](#what-the-pinned-files-check-looks-at)). If one is not, nothing is copied and
+   the Linux host is not even contacted.
+2. **The list.** It reads every file once, on Windows, and records its path, size, time
+   of last change and SHA-256. This list is what the copy must hold. A file that cannot
+   be read, or that changes while it is read, stops the push.
+3. **What changes.** It compares the list with its own record of what it put in the copy
+   before. Files that are in the record and no longer in the source are to be deleted
+   from the copy.
+4. **The destination.** It asks the Linux host whether the destination is the folder that
+   was prepared for this configuration. If not, it stops.
+5. **The copying.** From here on the copy changes, and it is marked as being changed
+   until the push completes. Files to be deleted are deleted; then rsync copies exactly
+   the files in the list. A file is complete at the destination or not there at all.
+6. **The source again.** It lists the source once more. If a file was added, removed or
+   changed since the list was made, what was copied may not be what the list says, so
+   the push starts again, once.
+7. **The check of the copy.** It asks the Linux host about every file in the list, and
+   each has to come back as there, with the same size and time as in the source. It also
+   asks what the destination holds besides.
+8. **The list goes to the destination**, with a record that the push completed, into the
+   folder `.pinned-sync` there. Only then does this computer update its own record.
+
+A push that stops in step 5 or later leaves the copy marked as being changed, which
+`pinned-sync-verify` reports. Push again; it picks up from what is there. Whatever a push
+said on the way, its last line says how it ended: `Done. ...` or `Not pushed: ...` with
+the reason.
+
+```
+Push 'team':  C:\Users\you\Contoso\Team Site - Documents  ->  you@linux-host.example.org:pinned-sync/team
+
+Checking that every file is kept on this device...
+  1204 files, all kept on this device.
+Reading every file, to make the list of what the copy must hold...
+  1204 files, 2.3 GB.
+  Since the last push (2027-01-03T07:00:38Z): 3 new, 1 changed, 2 no longer in the source.
+Connecting to the Linux host...
+Deleting what is no longer in the source (2 files)...
+  2 files deleted.
+Copying...
+  4 files copied; the other 1200 were there already, with the same size and time.
+Checking the copy against the list...
+  1204 files checked: each is at the destination, with the same size and time as in the source.
+
+Done. The copy holds what the source holds, 1204 files (2.3 GB), and the list to check it against.
+  SHA-256 of the list:  3f1c...
+  To check the copy on the Linux host at any time:  pinned-sync-verify ~/pinned-sync/team
+```
+
+| Option                | What it does                                                               |
+|-----------------------|----------------------------------------------------------------------------|
+| `-Preview`            | Says what a push would copy and delete, and changes nothing anywhere        |
+| `-Thorough`           | Compares every file by content instead of by size and time. Both computers read every file, so it takes about as long as copying everything. It also repairs a file that was changed at the destination without its size or time changing. |
+| `-AllowLargeDeletion` | Lets this push delete more than half of the copy (see below)               |
+
+What a push deletes, and what it never does:
+
+- **It deletes only what it put there.** A file is deleted from the copy when an earlier
+  push of this computer copied it and the source no longer has it, and a folder when that
+  leaves it empty. Anything else the destination holds is left alone and named at the end
+  of the push as not being in the source. (A file of the same path as one in the source
+  is replaced by it.)
+- **It stops before deleting most of a copy.** If ten files or more would go, they are
+  more than half of what it put there, and their content is nowhere in the source any
+  more, the push stops before changing anything and says so. Run it again with
+  `-AllowLargeDeletion` if that is what you mean. Files that were only moved or renamed
+  do not count.
+- **It never writes outside the destination folder**, and cannot: the key is limited to
+  it. It never writes into the source folder either; what it needs to remember is kept
+  under `%LOCALAPPDATA%`.
+
+Good to know:
+
+- Names the configuration skips (`~$*`, `*.tmp`, `desktop.ini` and `Thumbs.db` unless you
+  changed the list) are not copied, and neither are empty folders or links.
+- Files keep the time of their last change. At the destination they belong to your
+  account there and are created as `rw-r--r--` (folders `rwxr-xr-x`), less whatever the
+  umask of that account takes away.
+- When it cannot be sure that the copy is what it left there (its own record is gone, or
+  the list at the destination is not the one it sent), it compares everything by content
+  that time, as with `-Thorough`, and says so.
+- Only one push of a configuration runs at a time; a second one says so and does nothing.
+
+## Checking the copy on the Linux host
+
+Every complete push leaves two files in the folder `.pinned-sync` at the top of the copy:
+
+- `manifest`, the list: one line for each file, with its SHA-256, in the format of
+  `sha256sum`. The checksums were computed on Windows, from the files OneDrive keeps
+  there, before anything was copied.
+- `status`, the record of the push: when it started and finished, how many files and
+  bytes, and the SHA-256 of the list.
+
+Because the list is a plain `sha256sum` list, this already tells you whether every file in
+it is there and has the right content, with nothing but what is on every Linux system:
+
+```sh
+cd ~/pinned-sync/team && sha256sum --check --quiet .pinned-sync/manifest
+```
+
+`pinned-sync-verify` does that and the rest: it also finds what is in the folder and *not*
+in the list, notices a push that is under way or was cut short, checks that the list is the
+one the push recorded, and can fail a copy that has not been refreshed for too long. It is
+one file of Python 3 with no dependencies, and it only reads.
+
+Install it on the Linux host (or copy `linux/pinned-sync-verify` there from a clone):
+
+```sh
+mkdir -p ~/.local/bin
+curl -fsSL -o ~/.local/bin/pinned-sync-verify https://raw.githubusercontent.com/0xc0c0/onedrive-pinned-sync/main/linux/pinned-sync-verify
+chmod +x ~/.local/bin/pinned-sync-verify
+```
+
+The push does not put it there for you, on purpose: the key can only write into the
+destination folder, and a checker that arrived the same way as the files it checks would
+prove little.
+
+```
+$ pinned-sync-verify ~/pinned-sync/team
+pinned-sync-verify: /home/you/pinned-sync/team
+  configuration  team
+  last push      completed 3 hours ago (2027-01-04T07:00:41Z by the clock of the computer that pushed)
+  the list       1204 files, 2.3 GB; it is the one the last push recorded
+  its SHA-256    3f1c...
+  missing        0
+  changed        0
+  extra          0
+  result         VERIFIED by content: the folder holds what the list says
+```
+
+| Exit code | Meaning                                                                            |
+|-----------|------------------------------------------------------------------------------------|
+| 0         | The folder holds exactly what the list says                                        |
+| 1         | It does not (something is missing, changed or extra), or the last push is too old  |
+| 2         | It cannot be checked: no such folder, no push on record, or the list is unusable   |
+| 3         | A push is under way or was cut short, so nothing was compared. (With `--max-age`, a push that started longer ago than that and never completed gives 1.) |
+
+| Option            | What it does                                                                   |
+|-------------------|--------------------------------------------------------------------------------|
+| `--quick`         | Compares names and total size only, without reading the files                  |
+| `--max-age HOURS` | Also fails if the last push completed more than that many hours ago, or if one started that long ago and never completed. The age is measured on the Linux host's own clock. |
+| `--allow-extra`   | Reports what is in the folder and not in the list, but does not fail for it    |
+| `--quiet`         | Prints only the result                                                         |
+
+To have a stale or damaged copy show up without anyone looking, run it on a timer. The
+example below fails when the copy is not what the list says, and when no push has
+completed for 26 hours, whether because none was started or because one was cut short.
+With systemd, as your own account on the Linux host:
+
+```ini
+# ~/.config/systemd/user/pinned-sync-verify.service
+[Unit]
+Description=Check the copy made by onedrive-pinned-sync
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/pinned-sync-verify --max-age 26 %h/pinned-sync/team
+# 3 means that a push was running at that moment, which is not a failure.
+SuccessExitStatus=3
+```
+
+```ini
+# ~/.config/systemd/user/pinned-sync-verify.timer
+[Unit]
+Description=Check the copy made by onedrive-pinned-sync, once a day
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now pinned-sync-verify.timer
+systemctl --user status pinned-sync-verify.service    # the last result, with the report
+```
+
+(For the timer to run while you are signed out, your account needs
+`loginctl enable-linger`.)
+
+How much each check proves:
+
+| Check                         | Runs                    | Compares                                   |
+|-------------------------------|-------------------------|--------------------------------------------|
+| The push's own check          | At the end of each push | Every file in the list: there, with the size and time it has in the source |
+| `push -Thorough`              | When you ask for it     | Every file in the list, by content, as rsync compares it |
+| `pinned-sync-verify`          | Any time, on the host   | Every file in the list by the SHA-256 that Windows computed, and everything else in the folder |
+
+What none of them proves: the list is not signed. Someone who can write to your account
+on the Linux host can change the copy and the list together. The push shows the SHA-256
+of the list it made and the checker shows the SHA-256 of the list it used, so the two can
+be compared; and the next push notices by itself when the list at the destination is not
+the one it left there.
 
 ## What the pinned-files check looks at
 
@@ -127,18 +353,22 @@ and never changes anything.
 The check also fails when a folder cannot be read or when the source folder has no files,
 because a copy made from either would be missing files. Names that OneDrive itself does
 not sync (`~$*`, `*.tmp`, `desktop.ini`, `Thumbs.db` by default) are skipped by the check
-and will be skipped by the push. `pinned-sync edit` changes that list.
+and by the push. `pinned-sync edit` changes that list.
 
 If files fail the check: in File Explorer, right-click the folder, choose **Always keep
 on this device**, and wait for OneDrive to finish downloading.
 
-## What setup changes, and where things are kept
+## What is changed, and where things are kept
 
 | Where                 | What                                                                          |
 |-----------------------|-------------------------------------------------------------------------------|
 | Windows               | `%APPDATA%\onedrive-pinned-sync\config.json`: the configurations. No secrets. |
-| The WSL distribution  | `~/.config/onedrive-pinned-sync/<name>/`: the configuration's SSH key, the identity of its Linux host that you accepted, and a one-line file used to test the sign-in |
-| The Linux host        | Only what you paste there: the destination folder, a small marker file in it (`.pinned-sync/target`), and one line in `~/.ssh/authorized_keys` |
+| Windows               | `%LOCALAPPDATA%\onedrive-pinned-sync\state\<name>\`: what this computer remembers about its pushes (the last list, with sizes and times), and the working files of the push that is running. No secrets. Without it a push still works; it then deletes nothing. |
+| The WSL distribution  | `~/.config/onedrive-pinned-sync/<name>/`: the configuration's SSH key, the identity of its Linux host that you accepted, a one-line file used to test the sign-in, and an empty folder the push uses when it deletes |
+| The Linux host, by you | What you paste there during setup: the destination folder, a small marker file in it (`.pinned-sync/target`), and one line in `~/.ssh/authorized_keys` |
+| The Linux host, by a push | The files of the copy and, in `.pinned-sync/`, the list (`manifest`), the record of the push (`status`) and a folder for files that are arriving (`tmp`) |
+
+The source folder is only ever read.
 
 About the key:
 
@@ -164,12 +394,14 @@ About the key:
 copy on the Linux host alone, and tells you which line of `authorized_keys` there is no
 longer needed.
 
-The destination folder will be a mirror of the source: once the push exists, anything in
-it that is not in the source is deleted. Use a folder that is used for nothing else. The
-tool refuses two configurations that share a destination folder, or put one inside
-another, on the same host. The commands for the Linux host refuse a folder that already
-has files in it, a folder that was prepared for another configuration, and your home
-folder or a settings folder in it such as `~/.ssh`.
+The destination folder is meant to hold the copy and nothing else. A push deletes there
+only what an earlier push of the same computer put there, but a file that has the path of
+one in the source is replaced by it, and `pinned-sync-verify` counts anything else in the
+folder as a difference. So use a folder that is used for nothing else. The tool refuses
+two configurations that share a destination folder, or put one inside another, on the
+same host. The commands for the Linux host refuse a folder that already has files in it,
+a folder that was prepared for another configuration, and your home folder or a settings
+folder in it such as `~/.ssh`.
 
 ## Sharing a report
 
@@ -189,10 +421,31 @@ it:
 - **The Linux host does not answer from WSL, though it does from Windows.** A VPN on
   Windows is not always visible to WSL. The same goes for a host name that only the VPN
   knows.
-- **"... already has files in it"** when you run the commands on the Linux host. The
-  first push would delete those files, so the commands stop. Choose a new folder with
-  `pinned-sync edit <name>`, or move the files out of that one, then run
+- **"... already has files in it"** when you run the commands on the Linux host. A push
+  would replace files there that have the path of a file in the source, and the copy
+  could never be verified with other files in it, so the commands stop. Choose a new
+  folder with `pinned-sync edit <name>`, or move the files out of that one, then run
   `pinned-sync ssh <name>` for the commands again.
+- **"Not pushed: Not every file in the source is kept on this device."** In File Explorer,
+  right-click the folder, choose **Always keep on this device**, wait for OneDrive to
+  finish, and push again. Nothing was copied.
+- **"The source is still changing."** Files were added, removed or saved while the push
+  ran, twice in a row. Push again when OneDrive has finished syncing. Until a push
+  completes, the copy is marked as being changed.
+- **"Not pushed: The push would delete more than half of the copy."** Nothing was changed.
+  If the files were meant to go, run the push again with `-AllowLargeDeletion`. If not,
+  find out why they are missing from the source first: a folder that was un-synced or
+  moved looks the same as one that was emptied.
+- **The push names things at the destination that are not in the source.** It did not put
+  them there and leaves them alone. Delete them on the Linux host if they do not belong;
+  `pinned-sync-verify` counts them as a difference until then (or pass it
+  `--allow-extra`).
+- **`pinned-sync-verify` says a push is under way, and none is.** A push was cut short:
+  the computer went to sleep, the connection dropped, or it was stopped. Run the push
+  again.
+- **The push says of every file that the time of its last change differs.** The file
+  system of the destination folder does not keep times to the second (FAT and exFAT do
+  not). Use a folder on another file system.
 - **"rrsync was not found"** when you run the commands on the Linux host. Install the
   `rsync` package there. Some systems package `rrsync` separately, and some older ones
   keep it outside the search path (for example in `/usr/share/doc/rsync/scripts`), where
@@ -212,6 +465,8 @@ Import-Module .\windows\OneDrivePinnedSync
 Test-OneDrivePinned -Path 'C:\Users\you\Contoso\Team Site - Documents'
 Get-PinnedSyncConfiguration
 Get-PinnedSyncPrerequisite | Format-PinnedSyncReport
+$result = Invoke-PinnedSyncPush -Name team
+$result.Pushed    # $true when the copy is complete and was checked
 ```
 
 ## What this tool does not do
@@ -221,6 +476,9 @@ Get-PinnedSyncPrerequisite | Format-PinnedSyncReport
 - It cannot tell whether OneDrive itself is behind. If OneDrive is paused or signed out,
   the Windows copy goes stale and so does anything copied from it. The OneDrive icon in
   the notification area shows that.
+- It does not copy empty folders, links, or anything about a file except its content and
+  the time of its last change.
+- It does not run by itself yet. Each push is a command you run, or a task you schedule.
 - It does not install WSL or packages for you yet; it tells you the commands.
 
 ## Roadmap
@@ -229,9 +487,10 @@ Get-PinnedSyncPrerequisite | Format-PinnedSyncReport
 - [x] Read-only check of this computer and of each configuration
 - [x] Setup from the command line: configurations, and SSH inside WSL with a key that can
       only write into one folder
-- [ ] One-way push with rsync, with the pinned-files check before and after each run
-- [ ] On the Linux host: a status command with the time of the last good push, and a timer
-      that flags a stale copy
+- [x] One-way push with rsync: the pinned-files check first, a list of every file with
+      its SHA-256, and a check of the copy against the list at the end
+- [x] On the Linux host: `pinned-sync-verify`, which checks the copy against the list and
+      says when the last push completed (with example units for a timer)
 - [ ] Installing what is missing (WSL, rsync) and a scheduled task on Windows
 - [ ] A guarded two-way mode, designed on paper first
 
@@ -247,6 +506,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). In short:
 ```sh
 sh tests/check-hygiene.test.sh
 ```
+
+The tests of the push run real pushes, with a real rsync, against an SSH server they start
+themselves on localhost; they need Linux.
 
 ## License
 

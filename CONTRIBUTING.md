@@ -57,24 +57,41 @@ sh tests/check-hygiene.test.sh
 sh build/check-hygiene.sh --tracked --history
 ```
 
-Most tests run anywhere PowerShell does. Four files need more, and skip themselves where
+Most tests run anywhere PowerShell does. Six files need more, and skip themselves where
 they cannot run:
 
 | File                              | Needs                                                   |
 |-----------------------------------|---------------------------------------------------------|
 | `tests/EndToEnd.Tests.ps1`        | Linux with `sshd`, `rsync` and `rrsync`                 |
-| `tests/WslHelperScript.Tests.ps1` | The same; part of it runs with only `sh` and `ssh`      |
+| `tests/PushEndToEnd.Tests.ps1`    | The same, and `sha256sum` and `python3`                 |
+| `tests/WslHelperScript.Tests.ps1` | The same as the first; part of it runs with only `sh` and `ssh` |
+| `tests/Verify.Tests.ps1`          | Linux with `python3`                                    |
 | `tests/RemoteSetupScript.Tests.ps1` | Linux; pastes the commands for the Linux host into each of `bash`, `dash`, `zsh` and `busybox sh` that is installed, and runs `shellcheck` over them if it is |
-| `tests/Wsl.Tests.ps1`             | Windows with a Linux distribution in WSL, and `PINNED_SYNC_WSL_TESTS=1` |
+| `tests/Wsl.Tests.ps1`             | Windows with a Linux distribution in WSL, and `PINNED_SYNC_WSL_TESTS=1`. Its second part, a real push, also needs `sshd`, `rsync` with `rrsync`, `python3` and `sha256sum` inside the distribution |
 
-The first two start an SSH server of their own on localhost, as your account, with
+The first three start an SSH server of their own on localhost, as your account, with
 scratch folders for both home folders, and stop it afterwards. They are the only tests of
-the setup from start to finish, so run them on Linux (or inside WSL) before changing
-anything about SSH. CI sets `PINNED_SYNC_REQUIRE_LAB=1`, which turns "skipped because a
-tool is missing" into a failure.
+the setup and of the push from start to finish, so run them on Linux (or inside WSL)
+before changing anything about SSH or rsync. CI sets `PINNED_SYNC_REQUIRE_LAB=1`, which
+turns "skipped because a tool is missing" into a failure.
+
+Those tests pretend three things: that the computer is Windows, `wsl.exe`, and the
+listing of a OneDrive-synced folder. `tests/Wsl.Tests.ps1` pretends none of the first
+two: on Windows it pushes a folder on the Windows drive through the real `wsl.exe` to an
+SSH server that it starts inside the distribution, so it is the test to run on Windows
+before changing how files are read, how paths are handed to WSL, or how rsync's answers
+are read back.
+
+`tests/PushEndToEnd.Tests.ps1` does not take the tool's word for a push. After each one it
+reads the files at the destination and compares them with the source, puts the list the
+push left there to `sha256sum --check`, and runs `linux/pinned-sync-verify` on the folder.
+A test of a new way for a push to go wrong should do the same.
 
 `tests/Wsl.Tests.ps1` works inside your real distribution, which is why it has to be asked
-for: it creates one folder under `~/.config/onedrive-pinned-sync` and removes it again.
+for. It creates two folders under `~/.config/onedrive-pinned-sync` and one under `/tmp`,
+and starts an SSH server there as your account in the distribution, on a port of
+localhost; it stops the server and removes the folders again. The top of the file says
+exactly what it touches.
 
 ## How it is put together
 
@@ -88,8 +105,28 @@ for: it creates one folder under `~/.config/onedrive-pinned-sync` and removes it
   input, after one line that sets the request and its values, and reads back lines of the
   form `@@name=value`. Nothing that varies goes on the command line of `wsl.exe`, which
   does not pass on a value with a space in it reliably.
-- **The Linux host** is never changed by the tool. `Private/SshSetup.ps1` writes the
+- **The Linux host** is never changed by the setup. `Private/SshSetup.ps1` writes the
   commands for the person to run there.
+- **A push** is one pass through `Invoke-PushRound` in `Private/PushRound.ps1`, whose
+  header lists the steps and why they are in that order. Three things decide what it
+  does, and rsync is only told the result:
+  - the *list* (`Private/Manifest.ps1`): every file of the source with its SHA-256, read
+    on Windows. rsync is handed the names in it (`--files-from`); it is never left to walk
+    the source and decide for itself what to copy;
+  - the *record* (`Private/PushState.ps1`): the list of the last complete push, kept on
+    Windows outside the source. Only a path that is in the record (or in the note of a
+    push that did not complete) and not in the new list is ever deleted, and rsync is
+    handed those names as rules, with everything else excluded;
+  - what the Linux host *answers*. Each step is a request to the helper script, which
+    runs rsync with `--out-format` and passes on one line for each path. "The same" has
+    to be said by the host for each file; silence does not count.
+- **The copy's own folder**, `.pinned-sync` at the destination, holds the marker file
+  from the setup (`target`, which a push compares and never writes), the list
+  (`manifest`), the record of the push (`status`) and `tmp`, where rsync keeps a file
+  while it arrives.
+- **`linux/pinned-sync-verify`** is deliberately separate: one file, Python 3, standard
+  library only, read-only, installed by the person. It shares no code with the Windows
+  side; what it shares is the format of `manifest` and `status`.
 
 ## Conventions
 
@@ -107,6 +144,18 @@ for: it creates one folder under `~/.config/onedrive-pinned-sync` and removes it
 - Connect to the Linux host as little as possible. SSH servers count connections that end
   without a sign-in, or with a refused one, and turn a computer away for a while after
   several (OpenSSH 9.8 and later do this out of the box). A check of a working
-  configuration makes no such connection; the tests count them.
+  configuration makes no such connection, and neither does a push; the tests count them.
+- rsync with `--delete` is only ever run in two forms: as a dry run, to list what is at
+  the destination, and with an empty folder as its source, rules that name each file to
+  delete, a last rule on the command line that excludes everything else, and
+  `--max-delete`. Keep it that way: in the second form a mistake in the rules deletes
+  nothing, in any other form it can delete a copy. (`--from0` must come before
+  `--include-from` or `--exclude-from`, because rsync reads the file when it meets the
+  option.)
+- File names go to rsync in files, ended by NUL, never on a command line; and rsync
+  answers under `LC_ALL=C`, which makes it write every byte that is not plain ASCII as
+  `\#ooo`, so that no name can break a line or pass for one of the helper's own.
+- Names and paths are compared character by character (`-ceq`, ordinal comparers), never
+  the way Windows compares file names. The Linux host tells `Plan.txt` from `plan.txt`.
 - Text shown to people: say what happened and what to do next, in plain words. Do not
   tell anyone to edit the settings file.
