@@ -669,7 +669,12 @@ Describe 'A push from Windows, through WSL, to an SSH server inside the distribu
             ('and a third one ' + ('c' * 60))
         )
         $relative = ($folders -join '/') + '/a file at the very end of it.txt'
-        ($script:PushSource.Length + 1 + $relative.Length) | Should -BeGreaterThan 300
+        $length = $script:PushSource.Length + 1 + $relative.Length
+        $length | Should -BeGreaterThan 300
+        # Windows has a setting that lets programs use such paths. Whether it is on says
+        # how much a pass here proves, so it is put on record.
+        $setting = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name 'LongPathsEnabled' -ErrorAction SilentlyContinue).LongPathsEnabled
+        Write-Host "      The path is $length characters long. The long-path setting of Windows (LongPathsEnabled) is: $setting"
         try {
             $made = Invoke-InWsl -Line @(
                 'set -eu'
