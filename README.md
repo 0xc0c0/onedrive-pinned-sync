@@ -215,6 +215,9 @@ Good to know:
 
 - Names the configuration skips (`~$*`, `*.tmp`, `desktop.ini` and `Thumbs.db` unless you
   changed the list) are not copied, and neither are empty folders or links.
+- A file whose path is longer than 260 characters is copied like any other, as libraries
+  often have them. The long-path setting of Windows does not have to be on. (Only the
+  path of the source folder itself has to be one that Windows accepts as it is.)
 - Files keep the time of their last change. At the destination they belong to your
   account there and are created as `rw-r--r--` (folders `rwxr-xr-x`), less whatever the
   umask of that account takes away.
@@ -429,6 +432,13 @@ it:
 - **"Not pushed: Not every file in the source is kept on this device."** In File Explorer,
   right-click the folder, choose **Always keep on this device**, wait for OneDrive to
   finish, and push again. Nothing was copied.
+- **"Not pushed: Not every folder in the source could be read."** The push names each such
+  folder and what Windows said about it, most often that the account may not open it. A
+  copy made without it would be missing files, so nothing was copied. Put that right and
+  push again.
+- **"Not pushed: The source folder has no files in it."** An empty source is never pushed,
+  because that would empty the copy. If OneDrive no longer syncs the folder, or it was
+  moved, choose it again with `pinned-sync edit <name>`.
 - **"The source is still changing."** Files were added, removed or saved while the push
   ran, twice in a row. Push again when OneDrive has finished syncing. Until a push
   completes, the copy is marked as being changed.

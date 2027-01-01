@@ -82,11 +82,12 @@ function Get-ConfigurationPrerequisite {
             $detail = @($gate.Reasons) + @($gate.Warnings)
             if ($offenders.Count -gt 0) {
                 $detail += 'For example:'
-                $detail += @($offenders | ForEach-Object { "  [$($_.State)] $($_.RelativePath)" })
+                $detail += @(Format-PinnedCheckOffender -Offender $offenders | ForEach-Object { "  $_" })
             }
+            $advice = Get-PinnedCheckAdvice -Gate $gate
             $results.Add((New-PrereqResult -Id 'pinned-files' -Configuration $name -Status 'ActionNeeded' -Detail $detail `
-                        -Fix 'In File Explorer, right-click the folder, choose "Always keep on this device", and wait for OneDrive to finish downloading.' `
-                        -Sensitive @($offenders | ForEach-Object { $_.RelativePath })))
+                        -Fix $advice.Fix `
+                        -Sensitive (@($source) + @($offenders | ForEach-Object { $_.RelativePath }))))
         }
     }
 

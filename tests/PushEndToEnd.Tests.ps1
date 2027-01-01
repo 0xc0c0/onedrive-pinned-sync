@@ -428,6 +428,44 @@ Describe 'A push from start to finish' -Skip:($script:LabProblem -ne '') {
             Test-Path -LiteralPath (Join-Path -Path (Get-Destination 'stops') -ChildPath 'General/newer.docx') | Should -BeFalse
         }
 
+        It 'a folder that cannot be read: nothing is copied, and the push says which folder and why, not how to keep files on the device' {
+            Use-PushComputer
+            $script:LabUnreadable = @{ 'General' = "Access to the path 'General' is denied." }
+
+            $outcome = Invoke-LabPush -Name 'stops'
+
+            $text = Get-ShownText
+            $outcome.Pushed | Should -BeFalse
+            $outcome.Problem | Should -Be 'Not every folder in the source could be read.'
+            $outcome.Touched | Should -BeFalse
+            $text | Should -BeLike "*1 folder(s) could not be read*General  (Unreadable: Access to the path 'General' is denied.)*So nothing is copied: a copy made now would be missing files.*Nothing was changed at the destination.*Not pushed: Not every folder in the source could be read."
+            $text | Should -Not -BeLike '*Always keep on this device*'
+            $script:LabRequests.Count | Should -Be 0
+            Get-LabSnapshot -Path (Get-Destination 'stops') | Should -Be $script:StopBefore
+        }
+
+        It 'a source with no files left in it: nothing is copied and nothing is deleted' {
+            Use-PushComputer
+            $source = New-PushSetup -Name 'emptied' -File ([ordered]@{ 'a.txt' = 'a'; 'General/b.txt' = 'b' })
+            (Invoke-LabPush -Name 'emptied').Pushed | Should -BeTrue -Because (Get-ShownText)
+            $before = Get-LabSnapshot -Path (Get-Destination 'emptied')
+            Remove-Item -LiteralPath (Join-Path -Path $source -ChildPath 'a.txt') -Force
+            Remove-Item -LiteralPath (Join-Path -Path $source -ChildPath 'General') -Recurse -Force
+
+            $outcome = Invoke-LabPush -Name 'emptied'
+
+            $text = Get-ShownText
+            $outcome.Pushed | Should -BeFalse
+            $outcome.Problem | Should -Be 'The source folder has no files in it.'
+            $outcome.Touched | Should -BeFalse
+            $text | Should -BeLike '*The folder contains no files to push.*Nothing was changed at the destination.*Not pushed: The source folder has no files in it.'
+            $text | Should -Not -BeLike '*Always keep on this device*'
+            $text | Should -Not -BeLike '*would be missing files*'
+            $script:LabRequests.Count | Should -Be 0
+            Get-LabSnapshot -Path (Get-Destination 'emptied') | Should -Be $before
+            Test-Path -LiteralPath (Join-Path -Path (Get-Destination 'emptied') -ChildPath 'General/b.txt') | Should -BeTrue
+        }
+
         It 'a file that cannot be read: nothing is copied' {
             Use-PushComputer
             if ((Invoke-Lab -FilePath 'id' -ArgumentList @('-u')).Output -eq '0') {

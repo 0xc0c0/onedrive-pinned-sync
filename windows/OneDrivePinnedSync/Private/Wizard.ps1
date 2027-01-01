@@ -188,9 +188,15 @@ function Show-PinnedStatus {
     }
     else {
         foreach ($reason in @($gate.Reasons)) { Write-UserLine "  $reason" }
-        Write-UserLine '  The push will refuse to run until that is put right: in File Explorer, right-click the'
-        Write-UserLine '  folder, choose "Always keep on this device", and wait for OneDrive to finish. You can'
-        Write-UserLine '  carry on with the setup in the meantime.'
+        if ((Get-PinnedCheckAdvice -Gate $gate).NotKept) {
+            Write-UserLine '  The push will refuse to run until that is put right: in File Explorer, right-click the'
+            Write-UserLine '  folder, choose "Always keep on this device", and wait for OneDrive to finish. You can'
+            Write-UserLine '  carry on with the setup in the meantime.'
+        }
+        else {
+            Write-UserLine '  The push will refuse to run until that is put right. You can carry on with the setup'
+            Write-UserLine '  in the meantime.'
+        }
     }
     foreach ($warning in @($gate.Warnings)) { Write-UserLine "  Note: $warning" }
 }
