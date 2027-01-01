@@ -28,10 +28,12 @@ function Get-CloudFileEntry {
     OneDrive download anything.
 
     Emits one object per item with these properties:
-      Kind          Root, File, Directory, Link or Error
-      RelativePath  path below the starting folder ('' for the folder itself)
-      Attributes    the raw Windows attribute value
-      Message       why an item could not be read (Error entries only)
+      Kind            Root, File, Directory, Link or Error
+      RelativePath    path below the starting folder ('' for the folder itself)
+      Attributes      the raw Windows attribute value
+      Length          size in bytes, as the directory listing gives it (files only)
+      LastWriteTicks  time of the last change, in UTC ticks, from the listing (files only)
+      Message         why an item could not be read (Error entries only)
 
     Links are reported but not followed. A folder that cannot be listed produces an Error
     entry rather than an exception, so the caller sees every problem in one pass.
@@ -48,10 +50,12 @@ function Get-CloudFileEntry {
     $rootFull = $rootInfo.FullName.TrimEnd($separators)
 
     [pscustomobject]@{
-        Kind         = 'Root'
-        RelativePath = ''
-        Attributes   = [int]$rootInfo.Attributes
-        Message      = ''
+        Kind           = 'Root'
+        RelativePath   = ''
+        Attributes     = [int]$rootInfo.Attributes
+        Length         = [long]0
+        LastWriteTicks = [long]0
+        Message        = ''
     }
 
     $pending = New-Object -TypeName 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
@@ -66,10 +70,12 @@ function Get-CloudFileEntry {
         }
         catch {
             [pscustomobject]@{
-                Kind         = 'Error'
-                RelativePath = $relativeDirectory
-                Attributes   = 0
-                Message      = [string]$_.Exception.Message
+                Kind           = 'Error'
+                RelativePath   = $relativeDirectory
+                Attributes     = 0
+                Length         = [long]0
+                LastWriteTicks = [long]0
+                Message        = [string]$_.Exception.Message
             }
             continue
         }
@@ -78,6 +84,8 @@ function Get-CloudFileEntry {
             $attributes = [int]$child.Attributes
             $relative = $child.FullName.Substring($rootFull.Length).TrimStart($separators)
             $isDirectory = ($attributes -band $script:CloudAttribute.Directory) -ne 0
+            $length = [long]0
+            $ticks = [long]0
 
             if (Test-IsLinkEntry -Item $child -Attributes $attributes) {
                 $kind = 'Link'
@@ -88,13 +96,18 @@ function Get-CloudFileEntry {
             }
             else {
                 $kind = 'File'
+                # Both come with the directory listing; the file is not opened for them.
+                $length = [long]([System.IO.FileInfo]$child).Length
+                $ticks = [long]$child.LastWriteTimeUtc.Ticks
             }
 
             [pscustomobject]@{
-                Kind         = $kind
-                RelativePath = $relative
-                Attributes   = $attributes
-                Message      = ''
+                Kind           = $kind
+                RelativePath   = $relative
+                Attributes     = $attributes
+                Length         = $length
+                LastWriteTicks = $ticks
+                Message        = ''
             }
         }
     }

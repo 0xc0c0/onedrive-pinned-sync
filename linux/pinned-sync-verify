@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""Check a copy made by onedrive-pinned-sync against the list that came with it.
+
+Every push puts two small files in the folder .pinned-sync at the top of the copy:
+
+  manifest   the list of every file the copy must hold, with the SHA-256 of each. The
+             checksums were computed on the Windows computer, from the files OneDrive
+             keeps there, before anything was copied.
+  status     the record of the push: when it started and finished, how many files and
+             bytes, and the SHA-256 of the list.
+
+This program reads the files in the copy, on the computer that holds the copy, and
+compares. It reports
+
+  missing    in the list, not in the folder
+  changed    in the folder, but not with the content the list says
+  extra      in the folder, not in the list: files, folders that hold nothing the list
+             needs, and anything that is not an ordinary file or folder (links included;
+             they are never followed)
+
+and whether the last push is older than you allow. It changes nothing.
+
+The list is in the format of sha256sum, so the "missing" and "changed" part can also be
+had without this program:   cd FOLDER && sha256sum -c --quiet .pinned-sync/manifest
+
+Exit codes:
+  0  the folder holds exactly what the list says
+  1  it does not, or the last push is older than --max-age allows
+  2  it cannot be checked: no such folder, no push on record, unreadable
+  3  a push is under way (or was cut short); nothing was compared
+"""
+
+import argparse
+import hashlib
+import io
+import os
+import re
+import stat
+import sys
+import time
+
+VERSION = "0.1.0"
+STATE_FOLDER = b".pinned-sync"
+STATUS_LIMIT = 64 * 1024
+LISTED = 20
+
+OK, DIFFERENT, UNUSABLE, UNDER_WAY = 0, 1, 2, 3
+
+MANIFEST_LINE = re.compile(rb"^([0-9a-f]{64})  (.+)$")
+STATUS_LINE = re.compile(r"^([a-z][a-z0-9_]*)=(.*)$")
+STAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+
+class Unusable(Exception):
+    """The copy's own records are missing or cannot be read."""
+
+
+def shown(name):
+    """A file name as it can safely be printed: nothing in it reaches the terminal raw."""
+    text = name.decode("utf-8", "backslashreplace") if isinstance(name, bytes) else name
+    return "".join(ch if ch.isprintable() else "\\x%02x" % ord(ch) if ord(ch) < 256 else "\\u%04x" % ord(ch)
+                   for ch in text)
+
+
+def read_small_file(path, what, limit):
+    """The content of one of the copy's own files. It must be an ordinary file."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise Unusable("There is no %s in %s." % (what, shown(os.path.dirname(path))))
+    except OSError as error:
+        raise Unusable("The %s cannot be read: %s" % (what, error.strerror))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Unusable("The %s is not an ordinary file." % what)
+        data = b""
+        while len(data) <= limit:
+            block = os.read(fd, 65536)
+            if not block:
+                break
+            data += block
+        if len(data) > limit:
+            raise Unusable("The %s is larger than it can be." % what)
+        return data
+    finally:
+        os.close(fd)
+
+
+def read_status(folder):
+    """Returns (the values in the record of the push, the record as it is in the file)."""
+    data = read_small_file(os.path.join(folder, STATE_FOLDER, b"status"), "record of a push (.pinned-sync/status)", STATUS_LIMIT)
+    values = {}
+    for line in data.decode("utf-8", "replace").splitlines():
+        found = STATUS_LINE.match(line)
+        if found:
+            values.setdefault(found.group(1), found.group(2))
+    return values, data
+
+
+def read_manifest(folder):
+    """Returns ({path: sha256}, sha256 of the list itself). Paths are bytes."""
+    path = os.path.join(folder, STATE_FOLDER, b"manifest")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise Unusable("There is no list (.pinned-sync/manifest) in the folder.")
+    except OSError as error:
+        raise Unusable("The list (.pinned-sync/manifest) cannot be read: %s" % error.strerror)
+
+    entries = {}
+    digest = hashlib.sha256()
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise Unusable("The list (.pinned-sync/manifest) is not an ordinary file.")
+        for number, line in enumerate(handle, 1):
+            digest.update(line)
+            if not line.endswith(b"\n"):
+                raise Unusable("The list ends in the middle of line %d." % number)
+            found = MANIFEST_LINE.match(line[:-1])
+            if not found:
+                raise Unusable("Line %d of the list is not a checksum and a path." % number)
+            name = found.group(2)
+            parts = name.split(b"/")
+            if (name.startswith(b"/") or b"" in parts or b"." in parts or b".." in parts
+                    or parts[0] == STATE_FOLDER or any(byte < 32 or byte == 127 for byte in name)):
+                raise Unusable("Line %d of the list names a path that cannot be in a copy: %s" % (number, shown(name)))
+            if name in entries:
+                raise Unusable("The list names a path twice: %s" % shown(name))
+            entries[name] = found.group(1).decode("ascii")
+    return entries, digest.hexdigest()
+
+
+def walk(folder):
+    """Everything below the folder except its .pinned-sync: no link is followed.
+
+    Returns (files, empty, odd): files maps a path to (size, device, inode); empty is
+    the folders with nothing in them; odd is what is neither an ordinary file nor a
+    folder, and folders that cannot be listed, each with a word for what it is.
+    """
+    files, empty, odd = {}, [], {}
+    pending = [b""]
+    while pending:
+        relative = pending.pop()
+        try:
+            with os.scandir(os.path.join(folder, relative) if relative else folder) as listing:
+                children = list(listing)
+        except OSError as error:
+            if not relative:
+                raise Unusable("The folder cannot be listed: %s" % error.strerror)
+            odd[relative] = "a folder that cannot be listed"
+            continue
+        if relative and not children:
+            empty.append(relative)
+        for child in children:
+            name = relative + b"/" + child.name if relative else child.name
+            if not relative and child.name == STATE_FOLDER:
+                continue
+            try:
+                info = child.stat(follow_symlinks=False)
+            except OSError:
+                odd[name] = "something that cannot be looked at"
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(name)
+            elif stat.S_ISREG(info.st_mode):
+                files[name] = (info.st_size, info.st_dev, info.st_ino)
+            elif stat.S_ISLNK(info.st_mode):
+                odd[name] = "a link"
+            else:
+                odd[name] = "not an ordinary file"
+    return files, empty, odd
+
+
+def sha256_of(path, seen):
+    """The SHA-256 of an ordinary file, or None if it is not the file the listing saw."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != seen[1:]:
+            return None
+        digest = hashlib.sha256()
+        while True:
+            block = os.read(fd, 1024 * 1024)
+            if not block:
+                break
+            digest.update(block)
+        return digest.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def size_text(count):
+    if count < 1024:
+        return "%d bytes" % count
+    value = float(count)
+    for unit in ("KB", "MB", "GB", "TB"):
+        value /= 1024
+        if value < 1024 or unit == "TB":
+            return "%.1f %s" % (value, unit)
+    return "%d bytes" % count
+
+
+def age_text(seconds):
+    if seconds < 0:
+        return "in the future, by this computer's clock"
+    if seconds < 90:
+        return "a moment ago"
+    if seconds < 90 * 60:
+        return "%d minutes ago" % round(seconds / 60)
+    if seconds < 48 * 3600:
+        return "%d hours ago" % round(seconds / 3600)
+    return "%d days ago" % round(seconds / 86400)
+
+
+def row(out, label, text):
+    out("  %-14s %s" % (label, text))
+
+
+def show_list(out, label, names):
+    row(out, label, "%d" % len(names))
+    for name in names[:LISTED]:
+        out("      %s" % name)
+    if len(names) > LISTED:
+        out("      ... and %d more" % (len(names) - LISTED))
+
+
+def verify(folder, quick, max_age, allow_extra, out):
+    """Prints the report and returns the exit code."""
+    status, status_as_read = read_status(folder)
+    state = status.get("state", "")
+    # The record is written by the Linux host when it arrives, so this is a time by
+    # this computer's own clock, whatever the clock of the computer that pushed says.
+    arrived = os.lstat(os.path.join(folder, STATE_FOLDER, b"status")).st_mtime
+    age = time.time() - arrived
+    too_old = max_age is not None and age > max_age * 3600
+
+    out("pinned-sync-verify: %s" % shown(folder))
+    if status.get("configuration"):
+        row(out, "configuration", shown(status["configuration"]))
+
+    if state == "pushing":
+        started = status.get("started", "")
+        row(out, "last push", "started %s%s and has not completed: it is under way, or it was cut short"
+            % (age_text(age), " (%s)" % started if STAMP.match(started) else ""))
+        if too_old:
+            row(out, "result", "NOT VERIFIED: a push that started more than the %g hours allowed ago has not completed" % max_age)
+            return DIFFERENT
+        row(out, "result", "NOT CHECKED: a push is under way, or one was cut short. Try again when a push has completed.")
+        return UNDER_WAY
+    if state != "complete":
+        raise Unusable("The record of the push (.pinned-sync/status) does not say that a push completed.")
+
+    entries, list_digest = read_manifest(folder)
+    finished = status.get("finished", "")
+    row(out, "last push", "completed %s%s" % (age_text(age), " (%s by the clock of the computer that pushed)" % finished
+                                                if STAMP.match(finished) else ""))
+
+    problems = []
+    recorded_bytes = int(status["bytes"]) if status.get("bytes", "").isdigit() else None
+    if status.get("manifest_sha256", "") != list_digest:
+        problems.append("the list is not the one the last push recorded")
+        row(out, "the list", "NOT the one the last push recorded: its checksum differs")
+    elif status.get("files", "") != str(len(entries)):
+        problems.append("the list does not have the number of files the last push recorded")
+        row(out, "the list", "%d files; the last push recorded %s" % (len(entries), shown(status.get("files", "none"))))
+    else:
+        row(out, "the list", "%d files, %s; it is the one the last push recorded"
+            % (len(entries), size_text(recorded_bytes) if recorded_bytes is not None else "size not recorded"))
+    # The push shows the same number on the computer that made the list.
+    row(out, "its SHA-256", list_digest)
+
+    files, empty, odd = walk(folder)
+
+    missing = sorted(name for name in entries if name not in files)
+    present = sorted(name for name in entries if name in files)
+
+    changed = []
+    wrong_size = None
+    if quick:
+        total = sum(files[name][0] for name in present)
+        if not missing and recorded_bytes is not None and total != recorded_bytes:
+            wrong_size = "%s in all, where the last push recorded %s" % (size_text(total), size_text(recorded_bytes))
+    else:
+        for name in present:
+            try:
+                digest = sha256_of(os.path.join(folder, name), files[name])
+            except OSError as error:
+                changed.append("%s  (cannot be read: %s)" % (shown(name), error.strerror))
+                continue
+            if digest is None:
+                changed.append("%s  (was replaced while it was being read)" % shown(name))
+            elif digest != entries[name]:
+                changed.append(shown(name))
+
+    needed = set()
+    for name in entries:
+        position = name.find(b"/")
+        while position >= 0:
+            needed.add(name[:position])
+            position = name.find(b"/", position + 1)
+    extra = [shown(name) for name in files if name not in entries]
+    extra += ["%s/  (a folder with nothing in it)" % shown(name) for name in empty if name not in needed]
+    extra += ["%s  (%s)" % (shown(name), what) for name, what in odd.items()]
+    extra.sort()
+
+    # Whatever was found: if a push began while the files were being read, it was found
+    # in a copy that was changing, and says nothing about the copy.
+    try:
+        unchanged = read_status(folder)[1] == status_as_read
+    except Unusable:
+        unchanged = False
+    if not unchanged:
+        row(out, "result", "NOT CHECKED: a push began while the copy was being read. Try again when it has completed.")
+        return UNDER_WAY
+
+    show_list(out, "missing", [shown(name) for name in missing])
+    if quick:
+        row(out, "changed", "not looked for (--quick)" if wrong_size is None else "yes: %s" % wrong_size)
+    else:
+        show_list(out, "changed", changed)
+    show_list(out, "extra", extra)
+
+    if missing:
+        problems.append("%d missing" % len(missing))
+    if changed:
+        problems.append("%d changed" % len(changed))
+    if wrong_size is not None:
+        problems.append("the files are not the size the last push recorded")
+    if extra and not allow_extra:
+        problems.append("%d extra" % len(extra))
+    if too_old:
+        problems.append("the last push completed more than the %g hours allowed ago" % max_age)
+
+    if problems:
+        row(out, "result", "NOT VERIFIED: %s" % "; ".join(problems))
+        return DIFFERENT
+    how = "by name and total size" if quick else "by content"
+    note = " (%d extra, allowed)" % len(extra) if extra else ""
+    row(out, "result", "VERIFIED %s: the folder holds what the list says%s" % (how, note))
+    return OK
+
+
+def keep_output_printable():
+    """A file name this computer's language settings cannot print is written with \\x codes, not an error."""
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
+        else:  # Python 3.6
+            setattr(sys, name, io.TextIOWrapper(stream.detach(), encoding=stream.encoding,
+                                                errors="backslashreplace", line_buffering=True))
+
+
+def main(arguments=None):
+    parser = argparse.ArgumentParser(
+        prog="pinned-sync-verify",
+        description="Check a copy made by onedrive-pinned-sync against the list that came with it. Changes nothing.",
+        epilog="Exit codes: 0 verified; 1 not verified; 2 cannot be checked; 3 a push is under way.")
+    parser.add_argument("folder", help="the destination folder of a configuration, the one that holds .pinned-sync")
+    parser.add_argument("--quick", action="store_true",
+                        help="compare names and total size only; do not read the files")
+    parser.add_argument("--max-age", type=float, metavar="HOURS",
+                        help="also fail if the last push completed (or an unfinished one started) more than this many hours ago")
+    parser.add_argument("--allow-extra", action="store_true",
+                        help="report what is in the folder and not in the list, but do not fail because of it")
+    parser.add_argument("--quiet", action="store_true", help="print only the result")
+    parser.add_argument("--version", action="version", version="pinned-sync-verify " + VERSION)
+    options = parser.parse_args(arguments)
+    if options.max_age is not None and not options.max_age >= 0:
+        parser.error("--max-age cannot be negative")
+
+    keep_output_printable()
+    lines = []
+
+    def out(line):
+        if not options.quiet:
+            print(line)
+        lines.append(line)
+
+    folder = os.fsencode(options.folder).rstrip(b"/") or b"/"
+    try:
+        if not os.path.isdir(folder):
+            raise Unusable("There is no folder %s." % shown(folder))
+        code = verify(folder, options.quick, options.max_age, options.allow_extra, out)
+    except Unusable as problem:
+        print("pinned-sync-verify: %s" % problem, file=sys.stderr)
+        print("CANNOT BE CHECKED", file=sys.stderr)
+        return UNUSABLE
+    if options.quiet and lines:
+        print(lines[-1].split(None, 1)[1])
+    return code
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        # Whoever was reading the report stopped reading it.
+        sys.stderr.close()
+        sys.exit(UNUSABLE)

@@ -61,14 +61,22 @@ function Invoke-WslHelper {
         [AllowEmptyString()] [string] $Distribution = '',
         [Parameter(Mandatory = $true)] [string] $Verb,
         [AllowEmptyCollection()] [string[]] $Argument = @(),
-        [ValidateRange(1, 3600)] [int] $TimeoutSeconds = 90
+        [ValidateRange(1, 604800)] [int] $TimeoutSeconds = 90,
+        # Called with each line of the answer as it arrives, for a request that takes long.
+        [AllowNull()] [scriptblock] $OnLine = $null
     )
 
     $arguments = @()
     if ($Distribution -ne '') { $arguments += @('--distribution', $Distribution) }
     $arguments += @('--exec', 'sh', '-s')
 
-    $run = Invoke-Wsl -ArgumentList $arguments -InputText (Get-WslHelperInput -Verb $Verb -Argument $Argument) -TimeoutSeconds $TimeoutSeconds
+    $call = @{
+        ArgumentList   = $arguments
+        InputText      = (Get-WslHelperInput -Verb $Verb -Argument $Argument)
+        TimeoutSeconds = $TimeoutSeconds
+    }
+    if ($null -ne $OnLine) { $call['OnOutputLine'] = $OnLine }
+    $run = Invoke-Wsl @call
 
     $values = @{}
     $other = New-Object -TypeName 'System.Collections.Generic.List[string]'

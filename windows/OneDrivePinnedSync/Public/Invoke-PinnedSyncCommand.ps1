@@ -11,11 +11,12 @@ function Invoke-PinnedSyncCommand {
       edit [name]     change a configuration
       ssh [name]      set up, repair or test SSH inside WSL for a configuration
       check [name]    report whether this computer and the configurations are ready
+      push [name]     copy the source folder to the Linux host, and check the result
       remove [name]   remove a configuration
       help            show the commands
 
     Where a name is left out and there are several configurations, it asks which one;
-    check without a name covers all of them.
+    check and push without a name cover all of them.
 
     Everything it has to say is written for the person at the console.
 
@@ -35,6 +36,15 @@ function Invoke-PinnedSyncCommand {
     .PARAMETER AsJson
     With check: write the results as JSON instead of text.
 
+    .PARAMETER Preview
+    With push: say what would be copied and deleted, and change nothing.
+
+    .PARAMETER Thorough
+    With push: after copying, compare every file with the source by content.
+
+    .PARAMETER AllowLargeDeletion
+    With push: let it delete more than half of the copy.
+
     .OUTPUTS
     The exit code. For check: 0 ready, 1 action needed, 2 blocked. For the other
     commands: 0 done, 1 not done.
@@ -49,7 +59,10 @@ function Invoke-PinnedSyncCommand {
         [Parameter(Position = 1)] [string] $Name = '',
         [string] $ConfigPath = '',
         [switch] $Redact,
-        [switch] $AsJson
+        [switch] $AsJson,
+        [switch] $Preview,
+        [switch] $Thorough,
+        [switch] $AllowLargeDeletion
     )
 
     $usage = @(
@@ -60,13 +73,17 @@ function Invoke-PinnedSyncCommand {
         '  pinned-sync edit [name]     Change a configuration'
         '  pinned-sync ssh [name]      Set up, repair or test SSH inside WSL for a configuration'
         '  pinned-sync check [name]    Report whether this computer and the configurations are ready'
+        '  pinned-sync push [name]     Copy the source folder to the Linux host, and check the result'
         '  pinned-sync remove [name]   Remove a configuration'
         '  pinned-sync help            Show this text'
         ''
         'Options'
-        '  -ConfigPath <file>   Use another settings file than %APPDATA%\onedrive-pinned-sync\config.json'
-        '  -Redact              With check: hide paths, host names and account names, for a report you will share'
-        '  -AsJson              With check: write the results as JSON'
+        '  -ConfigPath <file>    Use another settings file than %APPDATA%\onedrive-pinned-sync\config.json'
+        '  -Redact               With check: hide paths, host names and account names, for a report you will share'
+        '  -AsJson               With check: write the results as JSON'
+        '  -Preview              With push: say what would be copied and deleted, and change nothing'
+        '  -Thorough             With push: compare every file with the source by content afterwards'
+        '  -AllowLargeDeletion   With push: let it delete more than half of the copy'
         ''
         'Settings are changed with these commands, not by editing the settings file.'
     )
@@ -116,6 +133,34 @@ function Invoke-PinnedSyncCommand {
                 $file = Get-ValidConfigFile -ConfigPath $ConfigPath
                 $target = Resolve-ConfigurationName -File $file -Name $Name
                 Remove-PinnedSyncConfiguration -Name $target -ConfigPath $file.Path | Out-Null
+                return 0
+            }
+
+            'push' {
+                $file = Get-ValidConfigFile -ConfigPath $ConfigPath
+                if ($Name -ne '') {
+                    $targets = @([string](Find-Configuration -File $file -Name $Name).Name)
+                }
+                else {
+                    $targets = @($file.Configurations | ForEach-Object { [string]$_.Name })
+                    if ($targets.Count -eq 0) { throw 'There are no configurations yet. Add one with:  pinned-sync add' }
+                    if ($AllowLargeDeletion -and $targets.Count -gt 1) {
+                        throw 'Say which configuration may delete that much:  pinned-sync push <name> -AllowLargeDeletion'
+                    }
+                }
+
+                $notDone = New-Object -TypeName 'System.Collections.Generic.List[string]'
+                foreach ($target in $targets) {
+                    if ($target -ne $targets[0]) { Write-UserLine '' }
+                    $outcome = Invoke-PinnedSyncPush -Name $target -ConfigPath $file.Path -Preview:$Preview -Thorough:$Thorough -AllowLargeDeletion:$AllowLargeDeletion
+                    if ([string]$outcome.Problem -ne '') { $notDone.Add($target) }
+                }
+                if ($targets.Count -gt 1) {
+                    Write-UserLine ''
+                    if ($notDone.Count -eq 0) { Write-UserLine "All $($targets.Count) configurations are done." }
+                    else { Write-UserLine "Not done: $($notDone -join ', ')." }
+                }
+                if ($notDone.Count -gt 0) { return 1 }
                 return 0
             }
 

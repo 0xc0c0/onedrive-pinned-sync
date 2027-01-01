@@ -18,7 +18,9 @@ function Get-LabProblem {
     # an error instead, so that a missing tool cannot quietly switch these tests off.
     param(
         # Without it, only what the helper script needs when no server is involved.
-        [switch] $WithServer
+        [switch] $WithServer,
+        # Other programs the tests in a file need.
+        [string[]] $Tool = @()
     )
 
     $problem = ''
@@ -26,8 +28,8 @@ function Get-LabProblem {
         # Never required here: the Windows jobs run the same test files.
         return 'it needs a Linux computer'
     }
-    $needed = @('sh', 'chmod', 'stat', 'ssh', 'ssh-keygen')
-    if ($WithServer) { $needed += @('ssh-keyscan', 'rsync', 'rrsync') }
+    $needed = @('sh', 'chmod', 'stat', 'ssh', 'ssh-keygen') + $Tool
+    if ($WithServer) { $needed += @('ssh-keyscan', 'rsync', 'rrsync', 'sha256sum', 'python3') }
     foreach ($tool in $needed) {
         if ($problem -eq '' -and -not (Get-Command -Name $tool -CommandType Application -ErrorAction SilentlyContinue)) {
             $problem = "$tool is not installed"
@@ -46,10 +48,10 @@ function Get-LabProblem {
 
 function Invoke-Lab {
     # Runs a program with a time limit and returns its exit code and output.
-    param([string] $FilePath, [string[]] $ArgumentList = @(), [string] $InputText = '', [hashtable] $Environment = @{}, [int] $TimeoutSeconds = 60)
+    param([string] $FilePath, [string[]] $ArgumentList = @(), [string] $InputText = '', [hashtable] $Environment = @{}, [int] $TimeoutSeconds = 60, [scriptblock] $OnOutputLine = $null)
 
-    InModuleScope OneDrivePinnedSync -Parameters @{ FilePath = $FilePath; ArgumentList = $ArgumentList; InputText = $InputText; Environment = $Environment; TimeoutSeconds = $TimeoutSeconds } {
-        Invoke-NativeCommand -FilePath $FilePath -ArgumentList $ArgumentList -InputText $InputText -Environment $Environment -TimeoutSeconds $TimeoutSeconds
+    InModuleScope OneDrivePinnedSync -Parameters @{ FilePath = $FilePath; ArgumentList = $ArgumentList; InputText = $InputText; Environment = $Environment; TimeoutSeconds = $TimeoutSeconds; OnOutputLine = $OnOutputLine } {
+        Invoke-NativeCommand -FilePath $FilePath -ArgumentList $ArgumentList -InputText $InputText -Environment $Environment -TimeoutSeconds $TimeoutSeconds -OnOutputLine $OnOutputLine
     }
 }
 
@@ -188,15 +190,117 @@ function Stop-LabServer {
 function Use-LabWsl {
     # In place of wsl.exe: whatever follows --exec is run here, with the home folder of
     # the pretend Linux distribution. Call it at the start of each test that needs it.
+    #
+    # $script:LabRequests collects the requests made of the helper script, in order, and
+    # $script:LabBeforeRequest, if set, is run with the name of each before it is made:
+    # for a test in which something happens between two steps.
+    $script:LabRequests = New-Object -TypeName 'System.Collections.Generic.List[string]'
+    $script:LabBeforeRequest = $null
+
     Mock -ModuleName OneDrivePinnedSync -CommandName Invoke-Wsl -MockWith {
         $index = [array]::IndexOf([string[]]$ArgumentList, '--exec')
         if ($index -lt 0) { throw "Unexpected wsl.exe arguments: $($ArgumentList -join ' ')" }
         $script:WslCalls.Add(($ArgumentList | Select-Object -First $index) -join ' ')
+        if ([string]$InputText -cmatch "(?m)^set -- '([a-z]+)'") {
+            $request = $Matches[1]
+            $script:LabRequests.Add($request)
+            if ($null -ne $script:LabBeforeRequest) { & $script:LabBeforeRequest $request | Out-Null }
+        }
         $limit = 120
         if ($TimeoutSeconds) { $limit = $TimeoutSeconds }
         Invoke-Lab -FilePath $ArgumentList[$index + 1] -ArgumentList @($ArgumentList | Select-Object -Skip ($index + 2)) `
-            -InputText ([string]$InputText) -Environment $script:WslEnvironment -TimeoutSeconds $limit
+            -InputText ([string]$InputText) -Environment $script:WslEnvironment -TimeoutSeconds $limit -OnOutputLine $OnOutputLine
     }
+}
+
+function Use-LabSource {
+    # In place of the listing of a OneDrive-synced folder: the folder is listed as it is,
+    # and every file in it counts as kept on this device, except those whose path below
+    # the folder (written with /) is in $script:LabThin, which count as online-only.
+    # $script:LabListed counts the listings, and $script:LabBeforeListing, if set, is run
+    # with that count before each one: for a test in which something happens to the
+    # source while a push is running. Call it at the start of each test that needs it.
+    $script:LabThin = @()
+    $script:LabListed = 0
+    $script:LabBeforeListing = $null
+
+    Mock -ModuleName OneDrivePinnedSync -CommandName Get-CloudFileEntry -MockWith {
+        $script:LabListed++
+        if ($null -ne $script:LabBeforeListing) { & $script:LabBeforeListing $script:LabListed | Out-Null }
+
+        $root = (Resolve-Path -LiteralPath $Path).ProviderPath.TrimEnd('/', '\')
+        [pscustomobject]@{ Kind = 'Root'; RelativePath = ''; Attributes = 0x00080010; Length = [long]0; LastWriteTicks = [long]0; Message = '' }
+        foreach ($item in @(Get-ChildItem -LiteralPath $root -Recurse -Force)) {
+            $relative = $item.FullName.Substring($root.Length).TrimStart('/', '\')
+            if ($item.PSIsContainer) {
+                [pscustomobject]@{ Kind = 'Directory'; RelativePath = $relative; Attributes = 0x00080010; Length = [long]0; LastWriteTicks = [long]0; Message = '' }
+                continue
+            }
+            $attributes = 525344
+            if ($script:LabThin -contains $relative.Replace('\', '/')) { $attributes = 5248544 }
+            [pscustomobject]@{ Kind = 'File'; RelativePath = $relative; Attributes = $attributes; Length = [long]$item.Length; LastWriteTicks = [long]$item.LastWriteTimeUtc.Ticks; Message = '' }
+        }
+    }
+}
+
+function New-LabConfiguration {
+    # A configuration that is ready to push: its key and the identity of the "Linux host"
+    # inside the pretend distribution, its destination folder prepared on the host by the
+    # commands the setup shows, and the configuration saved in the settings file. Needs
+    # the server to be running, and Use-LabWsl.
+    param(
+        [Parameter(Mandatory = $true)] [string] $Name,
+        [Parameter(Mandatory = $true)] [string] $Source,
+        [Parameter(Mandatory = $true)] [string] $ConfigPath,
+        [string] $RemotePath = '',
+        [string[]] $Exclude = @('~$*', '*.tmp', 'desktop.ini', 'Thumbs.db')
+    )
+
+    if ($RemotePath -eq '') { $RemotePath = "pinned-sync/$Name" }
+    $key = Invoke-LabStep -Verb 'key' -Argument @($Name)
+    Invoke-LabStep -Verb 'scan' -Argument @($Name, '127.0.0.1', [string]$script:Port) | Out-Null
+    Invoke-LabStep -Verb 'trust' -Argument @($Name) | Out-Null
+
+    $configuration = New-TestConfiguration -Name $Name -Source $Source -Library $Source -RemoteHost '127.0.0.1' -RemotePort $script:Port `
+        -RemoteUser $script:Account -RemotePath $RemotePath -WslDistribution 'Ubuntu' -Exclude $Exclude
+    $commands = InModuleScope OneDrivePinnedSync -Parameters @{ Configuration = $configuration; PublicKey = (Get-LabValue -Result $key -Name 'public') } {
+        Get-RemoteSetupScript -Configuration $Configuration -PublicKey $PublicKey
+    }
+    $run = Invoke-Lab -FilePath 'sh' -ArgumentList @('-s') -InputText $commands -Environment @{ HOME = $script:HostHome }
+    $run.ExitCode | Should -Be 0 -Because ($run.Output -join "`n")
+
+    $existing = @()
+    if (Test-Path -LiteralPath $ConfigPath) {
+        $existing = @(Get-PinnedSyncConfiguration -ConfigPath $ConfigPath | Where-Object { $_.Name -ne $Name })
+    }
+    Save-TestConfiguration -Path $ConfigPath -Configuration (@($existing) + @($configuration))
+    return $configuration
+}
+
+function Get-LabTree {
+    # Every file below a folder as "path<TAB>SHA-256", paths written with /, in order.
+    # Folders that hold no file are listed as "path/". Nothing is left out.
+    param([Parameter(Mandatory = $true)] [string] $Path, [string[]] $Except = @())
+
+    $root = (Resolve-Path -LiteralPath $Path).ProviderPath.TrimEnd('/', '\')
+    $lines = @(
+        foreach ($item in @(Get-ChildItem -LiteralPath $root -Recurse -Force)) {
+            $relative = $item.FullName.Substring($root.Length).TrimStart('/', '\').Replace('\', '/')
+            $skip = $false
+            foreach ($prefix in $Except) {
+                if ($relative -ceq $prefix -or $relative.StartsWith("$prefix/", [System.StringComparison]::Ordinal)) { $skip = $true }
+            }
+            if ($skip) { continue }
+            if ($item.PSIsContainer) {
+                if (@(Get-ChildItem -LiteralPath $item.FullName -Force).Count -eq 0) { "$relative/" }
+                continue
+            }
+            "$relative`t$((Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant())"
+        }
+    )
+    $lines = [string[]]$lines
+    [System.Array]::Sort([System.Array]$lines, [System.Collections.IComparer][System.StringComparer]::Ordinal)
+    return $lines
 }
 
 function Invoke-LabHelper {

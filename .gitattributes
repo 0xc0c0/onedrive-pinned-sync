@@ -1,8 +1,10 @@
 * text=auto
 
-# Shell scripts must keep Unix line endings wherever they are checked out.
+# Shell scripts must keep Unix line endings wherever they are checked out, and so must
+# the programs for the Linux host, which people copy there from a clone on Windows.
 *.sh text eol=lf
 .githooks/* text eol=lf
+linux/* text eol=lf
 
 # Batch files need Windows line endings to work reliably.
 *.cmd text eol=crlf

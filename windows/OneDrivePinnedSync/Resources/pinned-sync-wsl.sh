@@ -9,8 +9,10 @@
 #
 # The script keeps one folder per configuration under ~/.config/onedrive-pinned-sync,
 # holding that configuration's SSH key and the accepted identity of its Linux host. It
-# never asks a question and never reads the terminal. It writes nowhere else, and the
-# requests that only look (probe, inspect) write nothing at all.
+# never asks a question and never reads the terminal. On this computer it writes nowhere
+# else, and the requests that only look (probe, inspect) write nothing at all.
+#
+# Setup:
 #
 #   probe                                  which of the needed tools are installed
 #   key     NAME                           make the key if there is none; print the public half
@@ -20,7 +22,23 @@
 #   inspect NAME HOST PORT USER WINPATH    report everything the status check needs
 #   remove  NAME                           delete the configuration's folder
 #
+# The push. Each of these runs rsync against the destination folder on the Linux host. The
+# Windows side decides what is copied and what is deleted, and hands that over as files in
+# a working folder (RUN); SOURCE is the folder being copied. Both are Windows paths.
+#
+#   compare NAME HOST PORT USER RUN                    dry run: are the marker file and the list at the
+#                                                      destination the ones this computer expects
+#   mark    NAME HOST PORT USER RUN                    record at the destination that a push has started
+#   delete  NAME HOST PORT USER RUN LIMIT real|dry     delete the files named in RUN/gone.rules, and no others
+#   send    NAME HOST PORT USER RUN SOURCE files|content|again real|dry
+#                                                      copy the files named in RUN/files.list (or again.list)
+#   audit   NAME HOST PORT USER RUN SOURCE quick|content
+#                                                      dry run: what rsync makes of every file in the list
+#   extras  NAME HOST PORT USER RUN SOURCE             dry run: what is at the destination and not in the source
+#   finish  NAME HOST PORT USER RUN                    put the list and the record of the push at the destination
+#
 # Exit codes: 0 done, 1 failed, 3 the host did not answer, 64 an argument cannot be used.
+# For the push requests, 0 means that rsync was run; how that went is in the answer.
 #
 # A note on connections. An SSH server counts the connections from a computer that end
 # without a sign-in, or with a refused one, and turns that computer away for a while when
@@ -378,6 +396,191 @@ do_remove() {
     fi
 }
 
+# ---- The push --------------------------------------------------------------------------
+
+# Turns a Windows path into the path the same folder has inside this Linux distribution,
+# and leaves it in FOLDER. The first value says what the folder is, for the message.
+use_folder() {
+    command -v wslpath >/dev/null 2>&1 || fail 'This Linux distribution has no wslpath command, so it cannot find a Windows folder.'
+    FOLDER=$(wslpath -u "$2" 2>/dev/null) || FOLDER=''
+    case "$FOLDER" in
+        /*) ;;
+        *) fail "The Linux distribution cannot find $1: $2" ;;
+    esac
+    [ -d "$FOLDER" ] || fail "The Linux distribution cannot see $1: $2"
+}
+
+# What every push request starts with: the configuration, its key, and the working folder.
+use_push() {
+    need_home
+    use_name "$1"
+    use_target "$2" "$3"
+    use_account "$4"
+    [ -s "$DIR/id_ed25519" ] || fail 'There is no key for this configuration inside WSL yet.'
+    [ -s "$DIR/known_hosts" ] || fail "The Linux host's identity has not been accepted yet."
+    use_folder 'the folder this tool keeps its working files in' "$5"
+    RUN=$FOLDER
+    ssh_options
+    REMOTE_SHELL="ssh $SSH_OPTIONS -p $PORT -l $ACCOUNT"
+}
+
+use_source() {
+    use_folder 'the folder to copy' "$1"
+    SOURCE=$FOLDER
+}
+
+need_file() {
+    [ -f "$1" ] || fail "A working file for this step is missing: $1"
+}
+
+# Runs rsync and passes on what it says, as it says it. The lines rsync writes about a
+# file start with @@ already (see --out-format in the requests below); anything else that
+# rsync or ssh says is passed on as a note. The last line is rsync's exit code, under the
+# name given as the first value.
+#
+# LC_ALL=C makes rsync write every byte of a file name that is not plain ASCII as \#ooo.
+# So a name can never break a line or pass for a line of ours, and the Windows side can
+# turn it back into exactly the name it was.
+run_rsync() {
+    result=$1
+    shift
+    {
+        LC_ALL=C rsync --outbuf=L "$@" 2>&1
+        printf '@@%s=%s\n' "$result" "$?"
+    } | while IFS= read -r line; do
+        case "$line" in
+            '@@item='* | '@@extra='* | '@@proof='* | "@@$result="*) printf '%s\n' "$line" ;;
+            '') ;;
+            *) say note "$line" ;;
+        esac
+    done
+}
+
+# Nothing is written. The working folder holds a copy of the marker file a prepared
+# destination has, and of the list this computer sent with its last push. rsync reports
+# each as unchanged, new or different at the destination; with -ii it reports the
+# unchanged ones too, so "the same" is something the Linux host said, not an absence.
+do_compare() {
+    need_file "$RUN/check/.pinned-sync/target"
+    run_rsync rsync -n -ii -r -c --timeout=60 --out-format='@@item=%i %n' \
+        -e "$REMOTE_SHELL" "$RUN/check/" "$RSYNC_HOST:"
+}
+
+# Writes the status file, which says from now on that a push is under way, and makes the
+# folder rsync keeps a file in while it is arriving. That folder is emptied: what is in it
+# was left by a push that was cut short. The rules name those two things; everything else
+# at the destination is excluded, which for rsync also means: not to be deleted.
+do_mark() {
+    need_file "$RUN/begin/.pinned-sync/status"
+    [ -d "$RUN/begin/.pinned-sync/tmp" ] || fail "A working folder for this step is missing: $RUN/begin/.pinned-sync/tmp"
+    run_rsync rsync -r --delete --chmod=D755,F644 --timeout=60 \
+        --include='/.pinned-sync/' --include='/.pinned-sync/status' \
+        --include='/.pinned-sync/tmp/' --include='/.pinned-sync/tmp/**' --exclude='*' \
+        --out-format='@@item=%i %n' -e "$REMOTE_SHELL" "$RUN/begin/" "$RSYNC_HOST:"
+}
+
+# Deletes, at the destination, the files that gone.rules names, and a folder on the way to
+# one if that leaves it empty. Four things keep it to that:
+#   - rsync is given an empty folder as its source, so it has nothing to copy, and the
+#     only things it considers are the ones a rule includes;
+#   - the last rule excludes everything else, and it is on the command line, so it holds
+#     even if the file of rules is empty or cannot be made sense of;
+#   - the folder this tool keeps at the destination is excluded before any other rule;
+#   - --max-delete stops the Linux host at the number of deletions that was worked out.
+# (--from0 has to come before --include-from: rsync reads the file as soon as it meets
+# that option.)
+do_delete() {
+    limit=$1
+    mode=$2
+    need_file "$RUN/gone.rules"
+    empty="$DIR/empty"
+    mkdir -p "$empty" || fail "Could not create $empty"
+    [ -z "$(ls -A "$empty" 2>/dev/null)" ] || fail "$empty is not empty. Delete what is in it, then try again."
+
+    set -- -r --delete "--max-delete=$limit" --timeout=120 --exclude='/.pinned-sync/' \
+        --from0 "--include-from=$RUN/gone.rules" --exclude='*' \
+        --out-format='@@item=%i %n' -e "$REMOTE_SHELL" "$empty/" "$RSYNC_HOST:"
+    [ "$mode" = real ] || set -- -n "$@"
+    run_rsync rsync "$@"
+}
+
+# Copies the files in the list, and only those: rsync is not told to look through the
+# source folder, it is handed names. Every name in the list starts with "./", because
+# rsync takes a line that starts with # or ; for a comment. A file is complete at the
+# destination or not there at all: while it arrives it is kept in .pinned-sync/tmp.
+#
+# With "files", rsync leaves alone a file that has the same size and time of last change
+# at the destination. With "content" it compares the content instead (-c), for which both
+# computers read every file. "again" is for the files in again.list, of which the copy may
+# hold another version of the very same size: -I makes rsync send them regardless.
+#
+# (--timeout is how long rsync puts up with a connection on which nothing moves. While a
+# computer reads a large file to compare its content, nothing does, so that gets longer.)
+do_send() {
+    which=$1
+    mode=$2
+    list=files
+    [ "$which" != again ] || list=again
+    quiet=180
+    [ "$which" != content ] || quiet=3600
+    need_file "$RUN/$list.list"
+    set -- --from0 "--files-from=$RUN/$list.list" -t -O --chmod=D755,F644 "--timeout=$quiet" \
+        --out-format='@@item=%i %n' -e "$REMOTE_SHELL" "$SOURCE/" "$RSYNC_HOST:"
+    case "$which" in
+        again) set -- -I "$@" ;;
+        content) set -- -c "$@" ;;
+    esac
+    if [ "$mode" = real ]; then
+        set -- --temp-dir=.pinned-sync/tmp "$@"
+    else
+        set -- -n "$@"
+    fi
+    run_rsync rsync "$@"
+}
+
+# Nothing is written. rsync is asked what it would do about each file in the list, and
+# with -ii it answers for every one of them, also the ones it would leave alone. So the
+# Windows side can require an answer of "the same" for each file it expects in the copy.
+# "quick" compares size and time of last change; "content" compares the content, which
+# has both computers read every file.
+do_audit() {
+    depth=$1
+    quiet=180
+    [ "$depth" = quick ] || quiet=3600
+    need_file "$RUN/files.list"
+    set -- -n -ii --from0 "--files-from=$RUN/files.list" -t "--timeout=$quiet" \
+        --out-format='@@item=%i %n' -e "$REMOTE_SHELL" "$SOURCE/" "$RSYNC_HOST:"
+    [ "$depth" = quick ] || set -- -c "$@"
+    run_rsync rsync "$@"
+}
+
+# Nothing is written, and nothing is deleted: this is a dry run (-n), and its only use is
+# the list it prints of what is at the destination and not in the source. The names this
+# configuration skips are excluded from the source, and --delete-excluded has rsync list
+# them too when they are at the destination. The folder this tool keeps there is protected.
+do_extras() {
+    need_file "$RUN/skip.rules"
+    run_rsync rsync -n -r --delete --delete-excluded --filter='P /.pinned-sync/' \
+        --from0 "--exclude-from=$RUN/skip.rules" --timeout=180 \
+        --out-format='@@extra=%i %n' -e "$REMOTE_SHELL" "$SOURCE/" "$RSYNC_HOST:"
+}
+
+# Puts the list of what the copy holds, and the status file that says the push is
+# complete, at the destination: the list first, so that the status never speaks of a list
+# that is not there yet (rsync sends files in the order of their names). Then the Linux
+# host is asked, in a dry run that compares content, whether it now holds exactly those
+# two files.
+do_finish() {
+    need_file "$RUN/finish/.pinned-sync/manifest"
+    need_file "$RUN/finish/.pinned-sync/status"
+    run_rsync rsync -r --chmod=D755,F644 --timeout=120 \
+        --include='/.pinned-sync/' --include='/.pinned-sync/manifest' --include='/.pinned-sync/status' --exclude='*' \
+        --out-format='@@item=%i %n' -e "$REMOTE_SHELL" "$RUN/finish/" "$RSYNC_HOST:"
+    run_rsync proved -n -ii -r -c --timeout=120 \
+        --include='/.pinned-sync/' --include='/.pinned-sync/manifest' --include='/.pinned-sync/status' --exclude='*' \
+        --out-format='@@proof=%i %n' -e "$REMOTE_SHELL" "$RUN/finish/" "$RSYNC_HOST:"
+}
+
 main() {
     verb=${1:-}
     [ $# -eq 0 ] || shift
@@ -426,6 +629,57 @@ main() {
             need_home
             use_name "$1"
             do_remove
+            ;;
+        compare | mark | finish)
+            [ $# -eq 5 ] || fail "$verb needs a configuration name, a host, a port, an account and a working folder." 64
+            use_push "$@"
+            case "$verb" in
+                compare) do_compare ;;
+                mark) do_mark ;;
+                *) do_finish ;;
+            esac
+            ;;
+        delete)
+            [ $# -eq 7 ] || fail 'delete needs a configuration name, a host, a port, an account, a working folder, a limit and a mode.' 64
+            case "$6" in
+                '' | *[!0-9]*) fail "This limit cannot be used: $6" 64 ;;
+            esac
+            case "$7" in
+                real | dry) ;;
+                *) fail "This mode cannot be used: $7" 64 ;;
+            esac
+            use_push "$@"
+            do_delete "$6" "$7"
+            ;;
+        send)
+            [ $# -eq 8 ] || fail 'send needs a configuration name, a host, a port, an account, a working folder, a source folder, a list and a mode.' 64
+            case "$7" in
+                files | content | again) ;;
+                *) fail "This list cannot be used: $7" 64 ;;
+            esac
+            case "$8" in
+                real | dry) ;;
+                *) fail "This mode cannot be used: $8" 64 ;;
+            esac
+            use_push "$@"
+            use_source "$6"
+            do_send "$7" "$8"
+            ;;
+        audit)
+            [ $# -eq 7 ] || fail 'audit needs a configuration name, a host, a port, an account, a working folder, a source folder and a depth.' 64
+            case "$7" in
+                quick | content) ;;
+                *) fail "This depth cannot be used: $7" 64 ;;
+            esac
+            use_push "$@"
+            use_source "$6"
+            do_audit "$7"
+            ;;
+        extras)
+            [ $# -eq 6 ] || fail 'extras needs a configuration name, a host, a port, an account, a working folder and a source folder.' 64
+            use_push "$@"
+            use_source "$6"
+            do_extras
             ;;
         *)
             fail "Unknown request: $verb" 64

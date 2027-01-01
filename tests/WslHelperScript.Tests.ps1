@@ -92,6 +92,16 @@ Describe 'The helper script that runs inside WSL' -Skip:($script:LabProblem -ne 
             @{ Case = 'an account that looks like an option'; Verb = 'login'; Argument = @('team', 'linux-host.example.org', '22', '-oProxyCommand=id') }
             @{ Case = 'too few values'; Verb = 'scan'; Argument = @('team') }
             @{ Case = 'too many values'; Verb = 'key'; Argument = @('team', 'extra') }
+            @{ Case = 'a push request without its working folder'; Verb = 'compare'; Argument = @('team', 'linux-host.example.org', '22', 'you') }
+            @{ Case = 'a push request for a name that climbs out of its folder'; Verb = 'mark'; Argument = @('../x', 'linux-host.example.org', '22', 'you', '/tmp') }
+            @{ Case = 'a push request for a host that looks like an option'; Verb = 'finish'; Argument = @('team', '-oProxyCommand=id', '22', 'you', '/tmp') }
+            @{ Case = 'a limit on deleting that is not a number'; Verb = 'delete'; Argument = @('team', 'linux-host.example.org', '22', 'you', '/tmp', '5;id', 'real') }
+            @{ Case = 'a limit on deleting that is missing'; Verb = 'delete'; Argument = @('team', 'linux-host.example.org', '22', 'you', '/tmp', '', 'real') }
+            @{ Case = 'a way of deleting it does not know'; Verb = 'delete'; Argument = @('team', 'linux-host.example.org', '22', 'you', '/tmp', '5', 'really') }
+            @{ Case = 'a list to send that it does not know'; Verb = 'send'; Argument = @('team', 'linux-host.example.org', '22', 'you', '/tmp', '/tmp', 'everything', 'real') }
+            @{ Case = 'a way of sending it does not know'; Verb = 'send'; Argument = @('team', 'linux-host.example.org', '22', 'you', '/tmp', '/tmp', 'files', '') }
+            @{ Case = 'a way of checking it does not know'; Verb = 'audit'; Argument = @('team', 'linux-host.example.org', '22', 'you', '/tmp', '/tmp', 'thorough') }
+            @{ Case = 'a push request with a value too many'; Verb = 'extras'; Argument = @('team', 'linux-host.example.org', '22', 'you', '/tmp', '/tmp', 'more') }
         ) {
             $run = Invoke-LabHelper -Verb $Verb -Argument $Argument
             $run.ExitCode | Should -Be 64
@@ -281,6 +291,303 @@ Describe 'The helper script that runs inside WSL' -Skip:($script:LabProblem -ne 
             ($run.Values['detail'] -join ' ') | Should -BeLike '*Connection refused*'
             Test-Path -LiteralPath $script:StateRoot | Should -BeFalse
         }
+    }
+}
+
+Describe 'The helper script and the push, before anything is sent' -Skip:($script:LabProblem -ne '') {
+    BeforeAll {
+        Initialize-Lab -Root (Join-Path -Path $TestDrive -ChildPath 'lab')
+        $script:Work = Join-Path -Path $script:Lab -ChildPath 'run'
+        $script:Folder = Join-Path -Path $script:Lab -ChildPath 'source'
+        foreach ($folder in $script:Work, $script:Folder) { New-Item -Path $folder -ItemType Directory -Force | Out-Null }
+        # A host nothing listens on: if a request got as far as connecting, it would fail
+        # in another way than the one each test expects.
+        $script:Nowhere = @('team', '127.0.0.1', '9', $script:Account)
+
+        function Set-AcceptedIdentity {
+            # As if the identity of the Linux host had been fetched and accepted.
+            Set-Content -LiteralPath (Join-Path -Path (Join-Path -Path $script:StateRoot -ChildPath 'team') -ChildPath 'known_hosts') -Value '[127.0.0.1]:9 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBmDLIhlG0SqTLK2pBf0rLnDFxAFmrmQSjrQ7FB62mIh'
+        }
+    }
+
+    BeforeEach {
+        Use-LabWsl
+        Clear-LabState
+    }
+
+    It 'does not start before the configuration has a key' {
+        $run = Invoke-LabHelper -Verb 'compare' -Argument ($script:Nowhere + $script:Work)
+        $run.ExitCode | Should -Be 1
+        Get-LabValue $run 'error' | Should -Be 'There is no key for this configuration inside WSL yet.'
+        $run.Values.ContainsKey('rsync') | Should -BeFalse
+    }
+
+    It 'does not start before the identity of the Linux host has been accepted' {
+        Invoke-LabStep -Verb 'key' -Argument @('team') | Out-Null
+        $run = Invoke-LabHelper -Verb 'send' -Argument ($script:Nowhere + @($script:Work, $script:Folder, 'files', 'real'))
+        $run.ExitCode | Should -Be 1
+        Get-LabValue $run 'error' | Should -Be "The Linux host's identity has not been accepted yet."
+        $run.Values.ContainsKey('rsync') | Should -BeFalse
+    }
+
+    It 'does not start without <Case>' -ForEach @(
+        @{ Case = 'the folder of working files'; Verb = 'mark'; Tail = { @((Join-Path -Path $script:Lab -ChildPath 'no such folder')) }; Expect = 'The Linux distribution cannot see the folder this tool keeps its working files in: *no such folder' }
+        @{ Case = 'the folder to copy'; Verb = 'extras'; Tail = { @($script:Work, (Join-Path -Path $script:Lab -ChildPath 'no such source')) }; Expect = 'The Linux distribution cannot see the folder to copy: *no such source' }
+        @{ Case = 'the marker file to compare with'; Verb = 'compare'; Tail = { @($script:Work) }; Expect = 'A working file for this step is missing: *check/.pinned-sync/target' }
+        @{ Case = 'the record that a push has started'; Verb = 'mark'; Tail = { @($script:Work) }; Expect = 'A working file for this step is missing: *begin/.pinned-sync/status' }
+        @{ Case = 'the rules that say what to delete'; Verb = 'delete'; Tail = { @($script:Work, '3', 'real') }; Expect = 'A working file for this step is missing: *gone.rules' }
+        @{ Case = 'the list of files to send'; Verb = 'send'; Tail = { @($script:Work, $script:Folder, 'files', 'real') }; Expect = 'A working file for this step is missing: *files.list' }
+        @{ Case = 'the list of files to send again'; Verb = 'send'; Tail = { @($script:Work, $script:Folder, 'again', 'real') }; Expect = 'A working file for this step is missing: *again.list' }
+        @{ Case = 'the list of files to check'; Verb = 'audit'; Tail = { @($script:Work, $script:Folder, 'quick') }; Expect = 'A working file for this step is missing: *files.list' }
+        @{ Case = 'the names to skip'; Verb = 'extras'; Tail = { @($script:Work, $script:Folder) }; Expect = 'A working file for this step is missing: *skip.rules' }
+        @{ Case = 'the list to leave at the destination'; Verb = 'finish'; Tail = { @($script:Work) }; Expect = 'A working file for this step is missing: *finish/.pinned-sync/manifest' }
+    ) {
+        Invoke-LabStep -Verb 'key' -Argument @('team') | Out-Null
+        Set-AcceptedIdentity
+        $run = Invoke-LabHelper -Verb $Verb -Argument ($script:Nowhere + (& $Tail))
+        $run.ExitCode | Should -Be 1
+        Get-LabValue $run 'error' | Should -BeLike $Expect
+        $run.Values.ContainsKey('rsync') | Should -BeFalse
+    }
+
+    It 'does not delete when the folder it hands rsync as an empty source is not empty' {
+        Invoke-LabStep -Verb 'key' -Argument @('team') | Out-Null
+        Set-AcceptedIdentity
+        Set-Content -LiteralPath (Join-Path -Path $script:Work -ChildPath 'gone.rules') -Value '+ /a.txt'
+        $empty = Join-Path -Path (Join-Path -Path $script:StateRoot -ChildPath 'team') -ChildPath 'empty'
+        New-Item -Path $empty -ItemType Directory -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path -Path $empty -ChildPath 'stray.txt') -Value 'should not be here'
+        try {
+            $run = Invoke-LabHelper -Verb 'delete' -Argument ($script:Nowhere + @($script:Work, '1', 'real'))
+        }
+        finally {
+            Remove-Item -LiteralPath (Join-Path -Path $script:Work -ChildPath 'gone.rules') -Force
+        }
+        $run.ExitCode | Should -Be 1
+        Get-LabValue $run 'error' | Should -BeLike '*empty is not empty. Delete what is in it, then try again.'
+        $run.Values.ContainsKey('rsync') | Should -BeFalse
+    }
+
+    It 'reports what rsync made of a host that does not answer, as a result and not as a failure of its own' {
+        Invoke-LabStep -Verb 'key' -Argument @('team') | Out-Null
+        Set-AcceptedIdentity
+        $check = Join-Path -Path (Join-Path -Path $script:Work -ChildPath 'check') -ChildPath '.pinned-sync'
+        New-Item -Path $check -ItemType Directory -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path -Path $check -ChildPath 'target') -Value 'team'
+        try {
+            $run = Invoke-LabHelper -Verb 'compare' -Argument ($script:Nowhere + $script:Work)
+        }
+        finally {
+            Remove-Item -LiteralPath (Join-Path -Path $script:Work -ChildPath 'check') -Recurse -Force
+        }
+        $run.ExitCode | Should -Be 0
+        Get-LabValue $run 'rsync' | Should -Be '255'
+        ($run.Values['note'] -join "`n") | Should -BeLike '*Connection refused*'
+        @($run.Other).Count | Should -Be 0
+    }
+}
+
+Describe 'The helper script and the push, at the destination' -Skip:($script:ServerProblem -ne '') {
+    BeforeAll {
+        Initialize-Lab -Root (Join-Path -Path $TestDrive -ChildPath 'lab')
+        Start-LabServer -NoPenalty
+        $script:ConfigPath = Join-Path -Path $script:Lab -ChildPath 'config.json'
+        $script:Number = 0
+
+        function Set-TestFile {
+            param([string] $Root, [string] $RelativePath, [string] $Content = 'content')
+            $full = Join-Path -Path $Root -ChildPath $RelativePath
+            [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($full))
+            [System.IO.File]::WriteAllText($full, $Content)
+        }
+
+        function Set-WorkFile {
+            # A working file of a push, written the way the module writes it.
+            param([string] $Name, [string] $Text)
+            InModuleScope OneDrivePinnedSync -Parameters @{ Path = (Join-Path -Path $script:Work -ChildPath $Name); Text = $Text } { Write-TextFile -Path $Path -Text $Text }
+        }
+
+        function Invoke-PushRequest {
+            param([string] $Verb, [string[]] $Value = @())
+            Invoke-LabHelper -Verb $Verb -Argument (@($script:Name, '127.0.0.1', [string]$script:Port, $script:Account, $script:Work) + $Value)
+        }
+
+        function Get-Reported {
+            # What rsync said about each path, as "Kind Change Path".
+            param($Run, [string] $Under = 'item')
+            if (-not $Run.Values.ContainsKey($Under)) { return @() }
+            @(InModuleScope OneDrivePinnedSync -Parameters @{ Line = $Run.Values[$Under].ToArray() } { ConvertFrom-RsyncItem -Line $Line } |
+                    ForEach-Object { "$($_.Kind) $($_.Change) $($_.Path)".Replace('  ', ' ') })
+        }
+    }
+
+    AfterAll {
+        Stop-LabServer
+    }
+
+    BeforeEach {
+        # Each test gets a destination of its own, prepared the way the setup prepares it,
+        # with things in it that a push put there and things somebody else did.
+        Use-LabWsl
+        $script:Number++
+        $script:Name = "push$($script:Number)"
+        $script:Source = Join-Path -Path $script:Lab -ChildPath "source $($script:Number)"
+        foreach ($path in 'General/a.txt', 'General/b.txt', 'top.txt') { Set-TestFile -Root $script:Source -RelativePath $path -Content "source $path" }
+        $null = New-LabConfiguration -Name $script:Name -Source $script:Source -ConfigPath $script:ConfigPath
+        $script:Destination = Join-Path -Path (Join-Path -Path $script:HostHome -ChildPath 'pinned-sync') -ChildPath $script:Name
+        foreach ($path in 'ours/a.txt', 'ours/b.txt', 'ours/deep/c.txt', 'shared/ours.txt', 'shared/not ours.txt', 'not ours.txt', '.pinned-sync/manifest') {
+            Set-TestFile -Root $script:Destination -RelativePath $path -Content "destination $path"
+        }
+        $script:Work = InModuleScope OneDrivePinnedSync -Parameters @{ State = (Join-Path -Path $script:Lab -ChildPath "state $($script:Number)") } { Initialize-PushRunFolder -StateFolder $State }
+        $script:Gone = @('ours/a.txt', 'ours/b.txt', 'ours/deep/c.txt', 'shared/ours.txt')
+        $script:Rules = InModuleScope OneDrivePinnedSync -Parameters @{ Gone = $script:Gone } { ConvertTo-DeletionRuleText -GonePath $Gone }
+        $script:Unsigned = Get-ConnectionCount
+    }
+
+    It 'delete: removes the files the rules name, a folder only when that leaves it empty, and nothing else' {
+        Set-WorkFile -Name 'gone.rules' -Text $script:Rules
+        $run = Invoke-PushRequest -Verb 'delete' -Value @('7', 'real')
+
+        $run.ExitCode | Should -Be 0
+        Get-LabValue $run 'rsync' | Should -Be '0'
+        @(Get-Reported $run | Where-Object { $_ -like 'Deleted*' -and $_ -notlike '*ours' -and $_ -notlike '*deep' } | Sort-Object) | Should -Be @('Deleted ours/a.txt', 'Deleted ours/b.txt', 'Deleted ours/deep/c.txt', 'Deleted shared/ours.txt')
+        Get-LabTree -Path $script:Destination | Should -Be @(
+            ".pinned-sync/manifest`t$((Get-FileHash -LiteralPath (Join-Path -Path $script:Destination -ChildPath '.pinned-sync/manifest') -Algorithm SHA256).Hash.ToLowerInvariant())"
+            ".pinned-sync/target`t$((Get-FileHash -LiteralPath (Join-Path -Path $script:Destination -ChildPath '.pinned-sync/target') -Algorithm SHA256).Hash.ToLowerInvariant())"
+            "not ours.txt`t$((Get-FileHash -LiteralPath (Join-Path -Path $script:Destination -ChildPath 'not ours.txt') -Algorithm SHA256).Hash.ToLowerInvariant())"
+            "shared/not ours.txt`t$((Get-FileHash -LiteralPath (Join-Path -Path $script:Destination -ChildPath 'shared/not ours.txt') -Algorithm SHA256).Hash.ToLowerInvariant())"
+        )
+        Get-ConnectionCount | Should -Be $script:Unsigned
+    }
+
+    It 'delete: stops at the limit it was given' {
+        Set-WorkFile -Name 'gone.rules' -Text $script:Rules
+        $run = Invoke-PushRequest -Verb 'delete' -Value @('2', 'real')
+
+        $run.ExitCode | Should -Be 0
+        Get-LabValue $run 'rsync' | Should -Be '25'
+        ($run.Values['note'] -join "`n") | Should -BeLike '*Deletions stopped due to --max-delete limit*'
+        $left = @($script:Gone | Where-Object { Test-Path -LiteralPath (Join-Path -Path $script:Destination -ChildPath $_) })
+        $left.Count | Should -Be 2
+        Test-Path -LiteralPath (Join-Path -Path $script:Destination -ChildPath 'not ours.txt') | Should -BeTrue
+    }
+
+    It 'delete: deletes nothing when the rules <Case>' -ForEach @(
+        @{ Case = 'are empty'; Text = '' }
+        @{ Case = 'end in line breaks where rsync is told to expect NUL characters'; Text = "+ /ours/`n+ /ours/a.txt`n+ /not ours.txt`n" }
+        @{ Case = 'are not rules at all'; Text = "PK$([char]3)$([char]4) this is some other file" }
+    ) {
+        $before = Get-LabSnapshot -Path $script:Destination
+        Set-WorkFile -Name 'gone.rules' -Text $Text
+        $run = Invoke-PushRequest -Verb 'delete' -Value @('100', 'real')
+
+        $run.ExitCode | Should -Be 0
+        @(Get-Reported $run | Where-Object { $_ -like 'Deleted*' }).Count | Should -Be 0
+        Get-LabSnapshot -Path $script:Destination | Should -Be $before
+    }
+
+    It 'delete: cannot be made to touch the folder the tool keeps at the destination' {
+        $before = Get-LabSnapshot -Path $script:Destination
+        Set-WorkFile -Name 'gone.rules' -Text ("+ /.pinned-sync/$([char]0)+ /.pinned-sync/target$([char]0)+ /.pinned-sync/manifest$([char]0)+ /.pinned-sync/**$([char]0)")
+        $run = Invoke-PushRequest -Verb 'delete' -Value @('100', 'real')
+
+        Get-LabValue $run 'rsync' | Should -Be '0'
+        Get-LabSnapshot -Path $script:Destination | Should -Be $before
+    }
+
+    It 'the requests that only look change nothing at the destination' {
+        $before = Get-LabSnapshot -Path $script:Destination
+        Set-WorkFile -Name 'gone.rules' -Text $script:Rules
+        Set-WorkFile -Name 'files.list' -Text (InModuleScope OneDrivePinnedSync { ConvertTo-FileListText -Path @('General/a.txt', 'General/b.txt', 'top.txt') })
+        Set-WorkFile -Name 'again.list' -Text (InModuleScope OneDrivePinnedSync { ConvertTo-FileListText -Path @('top.txt') })
+        Set-WorkFile -Name 'skip.rules' -Text (InModuleScope OneDrivePinnedSync { ConvertTo-SkipRuleText -Pattern @('~$*') })
+        Set-WorkFile -Name 'check/.pinned-sync/target' -Text "$($script:Name)`n"
+        Set-WorkFile -Name 'check/.pinned-sync/manifest' -Text 'not what is there'
+
+        $compare = Invoke-PushRequest -Verb 'compare'
+        Get-Reported $compare | Should -Contain 'File Same .pinned-sync/target'
+        Get-Reported $compare | Should -Contain 'File Content .pinned-sync/manifest'
+
+        $delete = Invoke-PushRequest -Verb 'delete' -Value @('7', 'dry')
+        @(Get-Reported $delete | Where-Object { $_ -like 'Deleted*.txt' } | Sort-Object) | Should -Be @('Deleted ours/a.txt', 'Deleted ours/b.txt', 'Deleted ours/deep/c.txt', 'Deleted shared/ours.txt')
+
+        foreach ($list in 'files', 'content') {
+            @(Get-Reported (Invoke-PushRequest -Verb 'send' -Value @($script:Source, $list, 'dry')) | Where-Object { $_ -like 'File*' } | Sort-Object) | Should -Be @('File New General/a.txt', 'File New General/b.txt', 'File New top.txt')
+        }
+        @(Get-Reported (Invoke-PushRequest -Verb 'send' -Value @($script:Source, 'again', 'dry')) | Where-Object { $_ -like 'File*' }) | Should -Be @('File New top.txt')
+        foreach ($depth in 'quick', 'content') {
+            @(Get-Reported (Invoke-PushRequest -Verb 'audit' -Value @($script:Source, $depth)) | Where-Object { $_ -like 'File*' } | Sort-Object) | Should -Be @('File New General/a.txt', 'File New General/b.txt', 'File New top.txt')
+        }
+        $extras = Invoke-PushRequest -Verb 'extras' -Value @($script:Source)
+        @(Get-Reported $extras -Under 'extra' | Where-Object { $_ -like 'Deleted*.txt' } | Sort-Object) | Should -Be @('Deleted not ours.txt', 'Deleted ours/a.txt', 'Deleted ours/b.txt', 'Deleted ours/deep/c.txt', 'Deleted shared/not ours.txt', 'Deleted shared/ours.txt')
+        @(Get-Reported $extras -Under 'extra' | Where-Object { $_ -like '*.pinned-sync*' }).Count | Should -Be 0
+
+        foreach ($run in $compare, $delete, $extras) { Get-LabValue $run 'rsync' | Should -Be '0' }
+        Get-LabSnapshot -Path $script:Destination | Should -Be $before
+        Get-ConnectionCount | Should -Be $script:Unsigned
+    }
+
+    It 'send: copies the files in the list, and no other file of the source' {
+        Set-WorkFile -Name 'files.list' -Text (InModuleScope OneDrivePinnedSync { ConvertTo-FileListText -Path @('General/a.txt', 'top.txt') })
+        Set-WorkFile -Name 'begin/.pinned-sync/status' -Text "state=pushing`n"
+        # "mark" comes first in a push: it makes the folder that arriving files are kept in.
+        Get-LabValue (Invoke-PushRequest -Verb 'mark') 'rsync' | Should -Be '0'
+        $run = Invoke-PushRequest -Verb 'send' -Value @($script:Source, 'files', 'real')
+
+        Get-LabValue $run 'rsync' | Should -Be '0' -Because ($run.Values['note'] -join "`n")
+        @(Get-Reported $run | Where-Object { $_ -like 'File*' } | Sort-Object) | Should -Be @('File New General/a.txt', 'File New top.txt')
+        @(Get-ChildItem -LiteralPath (Join-Path -Path $script:Destination -ChildPath '.pinned-sync/tmp') -Force).Count | Should -Be 0
+        Get-Content -LiteralPath (Join-Path -Path $script:Destination -ChildPath 'General/a.txt') | Should -Be 'source General/a.txt'
+        Get-Content -LiteralPath (Join-Path -Path $script:Destination -ChildPath 'top.txt') | Should -Be 'source top.txt'
+        Test-Path -LiteralPath (Join-Path -Path $script:Destination -ChildPath 'General/b.txt') | Should -BeFalse
+        Get-Content -LiteralPath (Join-Path -Path $script:Destination -ChildPath 'not ours.txt') | Should -Be 'destination not ours.txt'
+    }
+
+    It 'send: reports a file of the list that is not there, and copies the others' {
+        Set-WorkFile -Name 'files.list' -Text (InModuleScope OneDrivePinnedSync { ConvertTo-FileListText -Path @('General/a.txt', 'General/gone.txt', 'top.txt') })
+        Set-WorkFile -Name 'begin/.pinned-sync/status' -Text "state=pushing`n"
+        Get-LabValue (Invoke-PushRequest -Verb 'mark') 'rsync' | Should -Be '0'
+        $run = Invoke-PushRequest -Verb 'send' -Value @($script:Source, 'files', 'real')
+
+        $run.ExitCode | Should -Be 0
+        Get-LabValue $run 'rsync' | Should -Be '23' -Because ($run.Values['note'] -join "`n")
+        ($run.Values['note'] -join "`n") | Should -BeLike '*General/gone.txt*No such file or directory*'
+        Test-Path -LiteralPath (Join-Path -Path $script:Destination -ChildPath 'top.txt') | Should -BeTrue
+    }
+
+    It 'send: does not start where the folder for arriving files was not made first' {
+        Set-WorkFile -Name 'files.list' -Text (InModuleScope OneDrivePinnedSync { ConvertTo-FileListText -Path @('top.txt') })
+        $before = Get-LabSnapshot -Path $script:Destination
+        $run = Invoke-PushRequest -Verb 'send' -Value @($script:Source, 'files', 'real')
+
+        Get-LabValue $run 'rsync' | Should -Not -Be '0'
+        Get-LabSnapshot -Path $script:Destination | Should -Be $before
+    }
+
+    It 'mark and finish: write the record and the list, and touch nothing else' {
+        Set-TestFile -Root $script:Destination -RelativePath '.pinned-sync/tmp/.half.Xy12' -Content 'left by a transfer that was cut short'
+        $others = Get-LabSnapshot -Path $script:Destination | Where-Object { $_ -notlike '*/.pinned-sync/tmp*' -and $_ -notlike '*/.pinned-sync/status *' -and $_ -notlike '*/.pinned-sync *' }
+        Set-WorkFile -Name 'begin/.pinned-sync/status' -Text "state=pushing`n"
+
+        $mark = Invoke-PushRequest -Verb 'mark'
+
+        Get-LabValue $mark 'rsync' | Should -Be '0'
+        Get-Content -LiteralPath (Join-Path -Path $script:Destination -ChildPath '.pinned-sync/status') | Should -Be 'state=pushing'
+        @(Get-ChildItem -LiteralPath (Join-Path -Path $script:Destination -ChildPath '.pinned-sync/tmp') -Force).Count | Should -Be 0
+        Get-LabSnapshot -Path $script:Destination | Where-Object { $_ -notlike '*/.pinned-sync/tmp*' -and $_ -notlike '*/.pinned-sync/status *' -and $_ -notlike '*/.pinned-sync *' } | Should -Be $others
+
+        Set-WorkFile -Name 'finish/.pinned-sync/manifest' -Text "$('a' * 64)  top.txt`n"
+        Set-WorkFile -Name 'finish/.pinned-sync/status' -Text "state=complete`n"
+        $finish = Invoke-PushRequest -Verb 'finish'
+
+        Get-LabValue $finish 'rsync' | Should -Be '0'
+        Get-LabValue $finish 'proved' | Should -Be '0'
+        @(Get-Reported $finish -Under 'proof' | Where-Object { $_ -like 'File*' }) | Should -Be @('File Same .pinned-sync/manifest', 'File Same .pinned-sync/status')
+        Get-Content -LiteralPath (Join-Path -Path $script:Destination -ChildPath '.pinned-sync/status') | Should -Be 'state=complete'
+        Get-Content -LiteralPath (Join-Path -Path $script:Destination -ChildPath '.pinned-sync/manifest') | Should -Be "$('a' * 64)  top.txt"
+        Get-Content -LiteralPath (Join-Path -Path $script:Destination -ChildPath '.pinned-sync/target') | Should -Be $script:Name
+        Get-Content -LiteralPath (Join-Path -Path $script:Destination -ChildPath 'not ours.txt') | Should -Be 'destination not ours.txt'
+        Get-ConnectionCount | Should -Be $script:Unsigned
     }
 }
 

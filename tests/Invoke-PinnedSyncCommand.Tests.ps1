@@ -31,10 +31,11 @@ Describe 'Invoke-PinnedSyncCommand' {
         Invoke-PinnedSyncCommand -Command 'help' | Should -Be 0
         Invoke-PinnedSyncCommand | Should -Be 0
         $text = Get-ShownText
-        foreach ($command in 'add', 'list', 'edit', 'ssh', 'check', 'remove') {
+        foreach ($command in 'add', 'list', 'edit', 'ssh', 'check', 'push', 'remove') {
             $text | Should -BeLike "*pinned-sync $command*"
         }
         $text | Should -BeLike '*not by editing the settings file*'
+        $text | Should -BeLike '*-Preview*-Thorough*-AllowLargeDeletion*'
     }
 
     It 'says so, shows the commands and fails for a command that does not exist' {
@@ -107,6 +108,81 @@ Describe 'Invoke-PinnedSyncCommand' {
             Invoke-PinnedSyncCommand -Command 'remove' -Name 'team' -ConfigPath $script:ConfigPath | Should -Be 1
             Get-ShownText | Should -BeLike '*Stopped. Nothing was removed.*'
             Get-ShownText | Should -Not -BeLike '*Could not finish*'
+        }
+    }
+
+    Context 'push' {
+        BeforeEach {
+            Save-TestConfiguration -Path $script:ConfigPath -Configuration @(
+                New-TestConfiguration -Name 'team' -WslDistribution 'Ubuntu'
+                New-TestConfiguration -Name 'notes' -RemotePath 'pinned-sync/notes' -WslDistribution 'Ubuntu'
+            )
+            $script:Failing = @()
+            Mock -ModuleName OneDrivePinnedSync -CommandName Invoke-PinnedSyncPush -MockWith {
+                $options = @(foreach ($option in 'Preview', 'Thorough', 'AllowLargeDeletion') { if ((Get-Variable -Name $option -ValueOnly)) { "-$option" } })
+                $script:Calls.Add((@("push $Name") + $options) -join ' ')
+                $ConfigPath | Should -Be $script:ConfigPath
+                $problem = ''
+                if ($script:Failing -contains $Name) { $problem = 'Not every file in the source is kept on this device.' }
+                [pscustomobject]@{ Name = $Name; Pushed = ($problem -eq ''); Problem = $problem }
+            }
+        }
+
+        It 'pushes the configuration that is named' {
+            Invoke-PinnedSyncCommand -Command 'push' -Name 'NOTES' -ConfigPath $script:ConfigPath | Should -Be 0
+            $script:Calls | Should -Be @('push notes')
+            Get-ShownText | Should -Not -BeLike '*configurations are done*'
+        }
+
+        It 'pushes every configuration, in order, when none is named, and does not ask which' {
+            Invoke-PinnedSyncCommand -Command 'push' -ConfigPath $script:ConfigPath | Should -Be 0
+            $script:Calls | Should -Be @('push team', 'push notes')
+            $script:Asked.Count | Should -Be 0
+            Get-ShownText | Should -BeLike '*All 2 configurations are done.'
+        }
+
+        It 'passes the options on' {
+            Invoke-PinnedSyncCommand -Command 'push' -Name 'team' -ConfigPath $script:ConfigPath -Preview | Should -Be 0
+            Invoke-PinnedSyncCommand -Command 'push' -Name 'team' -ConfigPath $script:ConfigPath -Thorough -AllowLargeDeletion | Should -Be 0
+            Invoke-PinnedSyncCommand -Command 'push' -ConfigPath $script:ConfigPath -Thorough | Should -Be 0
+            $script:Calls | Should -Be @('push team -Preview', 'push team -Thorough -AllowLargeDeletion', 'push team -Thorough', 'push notes -Thorough')
+        }
+
+        It 'fails when the push did not complete' {
+            $script:Failing = @('team')
+            Invoke-PinnedSyncCommand -Command 'push' -Name 'team' -ConfigPath $script:ConfigPath | Should -Be 1
+        }
+
+        It 'goes on to the others when one did not complete, names it at the end, and fails' {
+            $script:Failing = @('team')
+            Invoke-PinnedSyncCommand -Command 'push' -ConfigPath $script:ConfigPath | Should -Be 1
+            $script:Calls | Should -Be @('push team', 'push notes')
+            Get-ShownText | Should -BeLike '*Not done: team.'
+        }
+
+        It 'wants a name before it lets a push delete most of a copy' {
+            Invoke-PinnedSyncCommand -Command 'push' -ConfigPath $script:ConfigPath -AllowLargeDeletion | Should -Be 1
+            $script:Calls.Count | Should -Be 0
+            Get-ShownText | Should -BeLike '*Say which configuration may delete that much:  pinned-sync push <name> -AllowLargeDeletion'
+        }
+
+        It 'needs no name for that when there is only one configuration' {
+            Save-TestConfiguration -Path $script:ConfigPath -Configuration @(New-TestConfiguration -Name 'team' -WslDistribution 'Ubuntu')
+            Invoke-PinnedSyncCommand -Command 'push' -ConfigPath $script:ConfigPath -AllowLargeDeletion | Should -Be 0
+            $script:Calls | Should -Be @('push team -AllowLargeDeletion')
+        }
+
+        It 'says how to start when there is nothing to push' {
+            Save-TestConfiguration -Path $script:ConfigPath -Configuration @()
+            Invoke-PinnedSyncCommand -Command 'push' -ConfigPath $script:ConfigPath | Should -Be 1
+            Get-ShownText | Should -BeLike '*There are no configurations yet. Add one with:  pinned-sync add'
+            $script:Calls.Count | Should -Be 0
+        }
+
+        It 'fails, naming the configurations, for a name that does not exist' {
+            Invoke-PinnedSyncCommand -Command 'push' -Name 'nope' -ConfigPath $script:ConfigPath | Should -Be 1
+            Get-ShownText | Should -BeLike '*Could not finish:*team, notes*'
+            $script:Calls.Count | Should -Be 0
         }
     }
 

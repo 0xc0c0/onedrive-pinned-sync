@@ -46,6 +46,23 @@ Describe 'Get-CloudFileEntry (reads a real folder)' {
         @($script:Found | Where-Object { $_.Kind -eq 'Error' }).Count | Should -Be 0
     }
 
+    It 'gives for each file its size and the time of its last change, as the listing has them' {
+        foreach ($entry in @($script:Found | Where-Object { $_.Kind -eq 'File' })) {
+            $item = Get-Item -LiteralPath (Join-Path -Path $script:Root -ChildPath $entry.RelativePath)
+            $entry.Length | Should -Be $item.Length
+            $entry.Length | Should -BeOfType [long]
+            $entry.LastWriteTicks | Should -Be $item.LastWriteTimeUtc.Ticks
+        }
+        @($script:Found | Where-Object { $_.Kind -eq 'File' -and $_.RelativePath -like '*deep.txt' })[0].Length | Should -BeGreaterThan 0
+    }
+
+    It 'gives no size or time for what is not a file' {
+        foreach ($entry in @($script:Found | Where-Object { $_.Kind -ne 'File' })) {
+            $entry.Length | Should -Be 0
+            $entry.LastWriteTicks | Should -Be 0
+        }
+    }
+
     It 'reports a link without following it' {
         $linkRoot = Join-Path -Path $TestDrive -ChildPath 'links'
         $target = Join-Path -Path $TestDrive -ChildPath 'link-target'

@@ -22,6 +22,11 @@ function Test-OneDrivePinned {
     .PARAMETER MaxOffenders
     How many failing items to list in the result.
 
+    .PARAMETER IncludeFiles
+    Also return, in the Files property, every file that is kept on this device: its path
+    below the folder, its size and the time it was last changed, as the directory listing
+    gives them. The push copies exactly these files.
+
     .OUTPUTS
     An object whose Passed property is the verdict, with counts, reasons and the first
     failing items.
@@ -39,7 +44,9 @@ function Test-OneDrivePinned {
         [string[]] $Exclude = @(),
 
         [ValidateRange(0, 100000)]
-        [int] $MaxOffenders = 20
+        [int] $MaxOffenders = 20,
+
+        [switch] $IncludeFiles
     )
 
     if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
@@ -57,6 +64,7 @@ function Test-OneDrivePinned {
     $directories = 0
     $rootPinned = $false
     $offenders = New-Object -TypeName 'System.Collections.Generic.List[object]'
+    $files = New-Object -TypeName 'System.Collections.Generic.List[object]'
 
     foreach ($entry in Get-CloudFileEntry -Path $Path) {
         $kind = [string]$entry.Kind
@@ -85,6 +93,13 @@ function Test-OneDrivePinned {
 
         $state = Get-CloudFileState -Attributes $entry.Attributes
         $count[$state]++
+        if ($IncludeFiles -and $state -eq 'Pinned') {
+            $files.Add([pscustomobject]@{
+                    RelativePath   = [string]$entry.RelativePath
+                    Length         = [long](Get-PropertyValue $entry 'Length' 0)
+                    LastWriteTicks = [long](Get-PropertyValue $entry 'LastWriteTicks' 0)
+                })
+        }
         if ($state -ne 'Pinned' -and $offenders.Count -lt $MaxOffenders) {
             $offenders.Add([pscustomobject]@{
                     RelativePath = $entry.RelativePath
@@ -137,5 +152,6 @@ function Test-OneDrivePinned {
         Reasons        = $reasons.ToArray()
         Warnings       = $warnings.ToArray()
         Offenders      = $offenders.ToArray()
+        Files          = $files.ToArray()
     }
 }

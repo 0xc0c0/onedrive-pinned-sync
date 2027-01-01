@@ -44,14 +44,17 @@ switch ($Mode) {
         exit 0
     }
     'sleep' { Start-Sleep -Seconds 60; exit 0 }
+    'lines' { foreach ($number in 1..[int]$args[0]) { [Console]::Out.WriteLine("line $number") } ; exit 4 }
+    'slow' { [Console]::Out.WriteLine('first'); Start-Sleep -Seconds 2; [Console]::Out.WriteLine('second'); exit 0 }
+    'chatty' { [Console]::Out.WriteLine('before'); Start-Sleep -Seconds 60; exit 0 }
 }
 '@
 
         function Invoke-Helper {
-            param([string[]] $HelperArguments, [hashtable] $Environment = @{}, [int] $TimeoutSeconds = 60, [string] $InputText = '')
+            param([string[]] $HelperArguments, [hashtable] $Environment = @{}, [int] $TimeoutSeconds = 60, [string] $InputText = '', [scriptblock] $OnOutputLine = $null)
             $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script:Helper) + $HelperArguments
-            InModuleScope OneDrivePinnedSync -Parameters @{ Shell = $script:Shell; Arguments = $arguments; Environment = $Environment; Timeout = $TimeoutSeconds; InputText = $InputText } {
-                Invoke-NativeCommand -FilePath $Shell -ArgumentList $Arguments -Environment $Environment -InputText $InputText -TimeoutSeconds $Timeout
+            InModuleScope OneDrivePinnedSync -Parameters @{ Shell = $script:Shell; Arguments = $arguments; Environment = $Environment; Timeout = $TimeoutSeconds; InputText = $InputText; OnOutputLine = $OnOutputLine } {
+                Invoke-NativeCommand -FilePath $Shell -ArgumentList $Arguments -Environment $Environment -InputText $InputText -TimeoutSeconds $Timeout -OnOutputLine $OnOutputLine
             }
         }
     }
@@ -146,6 +149,62 @@ switch ($Mode) {
         $result.TimedOut | Should -BeFalse
         ($result.Output -join ' ') | Should -BeLike '*Could not start*'
     }
+
+    Context 'with something to do for each line the program prints' {
+        BeforeEach {
+            $script:Seen = New-Object -TypeName 'System.Collections.Generic.List[object]'
+            $script:Note = { param($Line) $script:Seen.Add([pscustomobject]@{ Line = $Line; At = [System.DateTime]::UtcNow }) }
+        }
+
+        It 'hands over every line, in order, and still returns them all with the exit code' {
+            $result = Invoke-Helper -HelperArguments @('lines', '3000') -OnOutputLine $script:Note
+            $result.ExitCode | Should -Be 4
+            $result.TimedOut | Should -BeFalse
+            $script:Seen.Count | Should -Be 3000
+            $script:Seen[0].Line | Should -Be 'line 1'
+            $script:Seen[2999].Line | Should -Be 'line 3000'
+            @($script:Seen | ForEach-Object { $_.Line }) | Should -Be $result.Output
+        }
+
+        It 'hands a line over when it is printed, not when the program ends' {
+            $result = Invoke-Helper -HelperArguments @('slow') -OnOutputLine $script:Note
+            $result.ExitCode | Should -Be 0
+            @($script:Seen | ForEach-Object { $_.Line }) | Should -Be @('first', 'second')
+            ($script:Seen[1].At - $script:Seen[0].At).TotalSeconds | Should -BeGreaterThan 1
+        }
+
+        It 'hands over what the program prints as output; what it prints as errors is returned at the end' {
+            $result = Invoke-Helper -HelperArguments @('fail') -OnOutputLine $script:Note
+            $result.ExitCode | Should -Be 3
+            @($script:Seen | ForEach-Object { $_.Line }) | Should -Be @('to output')
+            $result.Output | Should -Contain 'to output'
+            $result.Output | Should -Contain 'to error'
+        }
+
+        It 'goes on reading when handling a line fails' {
+            $script:Handled = 0
+            $result = Invoke-Helper -HelperArguments @('lines', '5') -OnOutputLine { param($Line) $script:Handled++; throw "cannot handle $Line" }
+            $result.ExitCode | Should -Be 4
+            $script:Handled | Should -Be 5
+            $result.Output | Should -Be @('line 1', 'line 2', 'line 3', 'line 4', 'line 5')
+        }
+
+        It 'still stops a program that runs past the time limit, and returns what it printed until then' {
+            $started = Get-Date
+            $result = Invoke-Helper -HelperArguments @('chatty') -TimeoutSeconds 3 -OnOutputLine $script:Note
+            $result.TimedOut | Should -BeTrue
+            $result.ExitCode | Should -Be -2
+            ((Get-Date) - $started).TotalSeconds | Should -BeLessThan 30
+            @($script:Seen | ForEach-Object { $_.Line }) | Should -Be @('before')
+            $result.Output | Should -Contain 'before'
+        }
+
+        It 'still hands the program its input' {
+            $result = Invoke-Helper -HelperArguments @('input') -InputText "first line`n" -OnOutputLine $script:Note
+            @($script:Seen | ForEach-Object { $_.Line }) | Should -Be @('read=[first line]')
+            $result.ExitCode | Should -Be 0
+        }
+    }
 }
 
 Describe 'Invoke-WslHelper' {
@@ -153,7 +212,7 @@ Describe 'Invoke-WslHelper' {
         $script:Sent = $null
         $script:Answer = [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Output = @() }
         Mock -ModuleName OneDrivePinnedSync -CommandName Invoke-Wsl -MockWith {
-            $script:Sent = [pscustomobject]@{ ArgumentList = @($ArgumentList); InputText = $InputText; TimeoutSeconds = $TimeoutSeconds }
+            $script:Sent = [pscustomobject]@{ ArgumentList = @($ArgumentList); InputText = $InputText; TimeoutSeconds = $TimeoutSeconds; OnOutputLine = $OnOutputLine }
             return $script:Answer
         }
 
@@ -226,6 +285,23 @@ Describe 'Invoke-WslHelper' {
         $run = Invoke-TestHelper
         $run.TimedOut | Should -BeTrue
         $run.Values.Count | Should -Be 0
+    }
+
+    It 'reads the answer in one piece unless it is asked to follow it line by line' {
+        Invoke-TestHelper | Out-Null
+        $script:Sent.OnOutputLine | Should -BeNullOrEmpty
+
+        $follow = { param($Line) }
+        InModuleScope OneDrivePinnedSync -Parameters @{ Follow = $follow } {
+            Invoke-WslHelper -Distribution 'Ubuntu' -Verb 'send' -TimeoutSeconds 86400 -OnLine $Follow
+        } | Out-Null
+        $script:Sent.OnOutputLine | Should -Be $follow
+        $script:Sent.TimeoutSeconds | Should -Be 86400
+    }
+
+    It 'allows a request up to a week, and no longer' {
+        { InModuleScope OneDrivePinnedSync { Invoke-WslHelper -Verb 'send' -TimeoutSeconds 604800 } } | Should -Not -Throw
+        { InModuleScope OneDrivePinnedSync { Invoke-WslHelper -Verb 'send' -TimeoutSeconds 604801 } } | Should -Throw
     }
 }
 

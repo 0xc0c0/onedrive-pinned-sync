@@ -163,6 +163,36 @@ function ConvertTo-NativeArgument {
     return '"' + $escaped + '"'
 }
 
+function Read-ArrivedLine {
+    # Takes one line that a program has printed, keeps it, and hands it to the caller's
+    # script block. Returns the read that waits for the next line, or $null when the
+    # program's output has ended.
+    [CmdletBinding()]
+    [OutputType([System.Threading.Tasks.Task])]
+    param(
+        [Parameter(Mandatory = $true)] [System.IO.StreamReader] $Reader,
+        [Parameter(Mandatory = $true)] [System.Threading.Tasks.Task] $Pending,
+        [Parameter(Mandatory = $true)] [System.Text.StringBuilder] $Collected,
+        [AllowNull()] [scriptblock] $OnOutputLine
+    )
+
+    $line = $null
+    if ($Pending.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) { $line = $Pending.Result }
+    if ($null -eq $line) { return $null }
+
+    [void]$Collected.Append([string]$line).Append("`n")
+    if ($null -ne $OnOutputLine) {
+        try {
+            $null = & $OnOutputLine ([string]$line)
+        }
+        catch {
+            # What is done with a line must not stop the program being read.
+            Write-Verbose "Handling a line of output failed: $($_.Exception.Message)"
+        }
+    }
+    return $Reader.ReadLineAsync()
+}
+
 function Invoke-NativeCommand {
     # Runs a program with no console input, collects what it prints, and gives up after a
     # time limit instead of waiting for ever. InputText, if given, is all the program
@@ -174,6 +204,10 @@ function Invoke-NativeCommand {
     # (PowerShell 7 does not. The only way to stop it is to change the console's
     # encoding, which would reach beyond this process.) So what is sent has to begin with
     # something that a byte order mark in front of it does not break.
+    #
+    # OnOutputLine, if given, is called with each line the program prints on its standard
+    # output, as the line arrives: for a program that runs long enough for a person to
+    # wonder what it is doing. What it prints is still all returned at the end.
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param(
@@ -181,7 +215,8 @@ function Invoke-NativeCommand {
         [AllowEmptyCollection()] [string[]] $ArgumentList = @(),
         [hashtable] $Environment = @{},
         [AllowEmptyString()] [string] $InputText = '',
-        [ValidateRange(1, 3600)] [int] $TimeoutSeconds = 90
+        [ValidateRange(1, 604800)] [int] $TimeoutSeconds = 90,
+        [AllowNull()] [scriptblock] $OnOutputLine = $null
     )
 
     $startInfo = New-Object -TypeName System.Diagnostics.ProcessStartInfo
@@ -214,7 +249,18 @@ function Invoke-NativeCommand {
     $inputPipe = $null
     $inputClosed = $true
     try {
-        $standardOutput = $process.StandardOutput.ReadToEndAsync()
+        # Without OnOutputLine the output is read in one piece, in the background. With
+        # it, one line at a time: each read is started here and looked at again in the
+        # loop below, so the lines are handed over on this thread.
+        $standardOutput = $null
+        $pendingLine = $null
+        $arrived = New-Object -TypeName System.Text.StringBuilder
+        if ($null -eq $OnOutputLine) {
+            $standardOutput = $process.StandardOutput.ReadToEndAsync()
+        }
+        else {
+            $pendingLine = $process.StandardOutput.ReadLineAsync()
+        }
         $standardError = $process.StandardError.ReadToEndAsync()
 
         # Input goes to the pipe itself, as plain UTF-8 bytes; the text writer that .NET
@@ -236,6 +282,9 @@ function Invoke-NativeCommand {
         $deadline = [System.DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
         $timedOut = $false
         while (-not $process.WaitForExit(50)) {
+            while ($null -ne $pendingLine -and $pendingLine.IsCompleted) {
+                $pendingLine = Read-ArrivedLine -Reader $process.StandardOutput -Pending $pendingLine -Collected $arrived -OnOutputLine $OnOutputLine
+            }
             if (-not $inputClosed -and $pendingWrite.IsCompleted) {
                 try {
                     $inputPipe.Close()
@@ -260,7 +309,19 @@ function Invoke-NativeCommand {
             [void]$process.WaitForExit(5000)
         }
 
-        $readers = [System.Threading.Tasks.Task[]]@($standardOutput, $standardError)
+        # The program has ended; what it printed last may still be on its way.
+        $patience = [System.DateTime]::UtcNow.AddSeconds(5)
+        while ($null -ne $pendingLine -and [System.DateTime]::UtcNow -lt $patience) {
+            if ($pendingLine.IsCompleted) {
+                $pendingLine = Read-ArrivedLine -Reader $process.StandardOutput -Pending $pendingLine -Collected $arrived -OnOutputLine $OnOutputLine
+            }
+            else {
+                Start-Sleep -Milliseconds 10
+            }
+        }
+
+        $readers = [System.Threading.Tasks.Task[]]@($standardError)
+        if ($null -ne $standardOutput) { $readers = [System.Threading.Tasks.Task[]]@($standardOutput, $standardError) }
         try {
             [void][System.Threading.Tasks.Task]::WaitAll($readers, 5000)
         }
@@ -268,7 +329,7 @@ function Invoke-NativeCommand {
             Write-Verbose "Reading output from ${FilePath} failed: $($_.Exception.Message)"
         }
 
-        $text = ''
+        $text = $arrived.ToString()
         foreach ($reader in $readers) {
             if ($reader.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) {
                 $text += [string]$reader.Result + "`n"
@@ -310,10 +371,11 @@ function Invoke-Wsl {
     param(
         [Parameter(Mandatory = $true)] [string[]] $ArgumentList,
         [AllowEmptyString()] [string] $InputText = '',
-        [ValidateRange(1, 3600)] [int] $TimeoutSeconds = 90
+        [ValidateRange(1, 604800)] [int] $TimeoutSeconds = 90,
+        [AllowNull()] [scriptblock] $OnOutputLine = $null
     )
 
-    return Invoke-NativeCommand -FilePath 'wsl.exe' -ArgumentList $ArgumentList -Environment @{ WSL_UTF8 = '1' } -InputText $InputText -TimeoutSeconds $TimeoutSeconds
+    return Invoke-NativeCommand -FilePath 'wsl.exe' -ArgumentList $ArgumentList -Environment @{ WSL_UTF8 = '1' } -InputText $InputText -TimeoutSeconds $TimeoutSeconds -OnOutputLine $OnOutputLine
 }
 
 function Set-ClipboardText {

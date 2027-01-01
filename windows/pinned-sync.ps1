@@ -2,7 +2,7 @@
 <#
 .SYNOPSIS
 The onedrive-pinned-sync command: set up what to copy and where to, set up SSH inside WSL,
-and check that everything is ready.
+check that everything is ready, and push.
 
 .DESCRIPTION
   pinned-sync add             Add a configuration: choose a OneDrive-synced folder and where to copy it
@@ -10,18 +10,20 @@ and check that everything is ready.
   pinned-sync edit [name]     Change a configuration
   pinned-sync ssh [name]      Set up, repair or test SSH inside WSL for a configuration
   pinned-sync check [name]    Report whether this computer and the configurations are ready
+  pinned-sync push [name]     Copy the source folder to the Linux host, and check the result
   pinned-sync remove [name]   Remove a configuration
   pinned-sync help            Show the commands
 
 Settings are changed with these commands, not by editing the settings file. The commands
-ask questions, so run them in a console window.
+that change settings ask questions, so run them in a console window. check and push ask
+nothing.
 
 .PARAMETER Command
-add, list, edit, ssh, check, remove or help.
+add, list, edit, ssh, check, push, remove or help.
 
 .PARAMETER Name
 The configuration the command is about. Where it is left out and there are several, the
-command asks which one; check without a name covers all of them.
+command asks which one; check and push without a name cover all of them.
 
 .PARAMETER ConfigPath
 The settings file. Defaults to %APPDATA%\onedrive-pinned-sync\config.json.
@@ -33,8 +35,22 @@ With check: replace folder paths, host names, account and configuration names wi
 .PARAMETER AsJson
 With check: write the results as JSON instead of text.
 
+.PARAMETER Preview
+With push: say what would be copied and deleted, and change nothing.
+
+.PARAMETER Thorough
+With push: after copying, compare every file with the source by content instead of by size
+and time. Both computers read every file.
+
+.PARAMETER AllowLargeDeletion
+With push: let it delete more than half of the copy. Without this, such a push stops
+before changing anything.
+
 .EXAMPLE
 .\pinned-sync.cmd add
+
+.EXAMPLE
+.\pinned-sync.cmd push team -Preview
 
 .EXAMPLE
 .\pinned-sync.cmd check -Redact
@@ -49,7 +65,10 @@ param(
     [Parameter(Position = 1)] [string] $Name = '',
     [string] $ConfigPath = '',
     [switch] $Redact,
-    [switch] $AsJson
+    [switch] $AsJson,
+    [switch] $Preview,
+    [switch] $Thorough,
+    [switch] $AllowLargeDeletion
 )
 
 $ErrorActionPreference = 'Stop'
@@ -57,5 +76,6 @@ $ErrorActionPreference = 'Stop'
 $modulePath = Join-Path -Path (Join-Path -Path $PSScriptRoot -ChildPath 'OneDrivePinnedSync') -ChildPath 'OneDrivePinnedSync.psd1'
 Import-Module -Name $modulePath -Force
 
-$code = Invoke-PinnedSyncCommand -Command $Command -Name $Name -ConfigPath $ConfigPath -Redact:$Redact -AsJson:$AsJson
+$code = Invoke-PinnedSyncCommand -Command $Command -Name $Name -ConfigPath $ConfigPath -Redact:$Redact -AsJson:$AsJson `
+    -Preview:$Preview -Thorough:$Thorough -AllowLargeDeletion:$AllowLargeDeletion
 exit $code

@@ -49,6 +49,20 @@ $script:WslHelperText = ''
 # Names that OneDrive itself does not sync. They are skipped by the check and by the push.
 $script:DefaultExclude = @('~$*', '*.tmp', 'desktop.ini', 'Thumbs.db')
 
+# The folder this tool keeps for itself at the top of a copy on the Linux host: the marker
+# file that says which configuration the copy belongs to, the list of what the copy holds,
+# and the record of the last push.
+$script:RemoteStateFolder = '.pinned-sync'
+
+# This tool's version, as written into the record of a push.
+$script:ToolVersion = '0.1.0'
+
+# While a push reads or copies many files, it says how far it has got this often.
+$script:ProgressEverySeconds = 20
+
+# Set while a step of a push is running, for the lines that say how far it has got.
+$script:PushProgress = $null
+
 $privateFiles = @(Get-ChildItem -Path (Join-Path -Path $PSScriptRoot -ChildPath 'Private') -Filter '*.ps1' | Sort-Object -Property Name)
 $publicFiles = @(Get-ChildItem -Path (Join-Path -Path $PSScriptRoot -ChildPath 'Public') -Filter '*.ps1' | Sort-Object -Property Name)
 
