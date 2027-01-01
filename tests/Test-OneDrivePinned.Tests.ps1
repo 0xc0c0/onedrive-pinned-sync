@@ -96,6 +96,45 @@ Describe 'Test-OneDrivePinned' {
         $result.Excluded | Should -Be 3
     }
 
+    It 'returns no list of files unless asked' {
+        $script:Entries = @(
+            New-TestEntry Root '' $script:PinnedFolder
+            New-TestEntry File 'b.xlsx' $script:Pinned
+        )
+        @((Test-OneDrivePinned -Path $script:Folder).Files).Count | Should -Be 0
+    }
+
+    It 'lists, when asked, each file that is to be copied with its size and the time of its last change' {
+        $script:Entries = @(
+            New-TestEntry Root '' $script:PinnedFolder
+            New-TestEntry Directory 'Plans' $script:PinnedFolder
+            [pscustomobject]@{ Kind = 'File'; RelativePath = 'Plans\a.docx'; Attributes = $script:Pinned; Length = [long]5000000000; LastWriteTicks = [long]638712345678901234; Message = '' }
+            [pscustomobject]@{ Kind = 'File'; RelativePath = 'b.xlsx'; Attributes = $script:Pinned; Length = [long]0; LastWriteTicks = [long]638700000000000000; Message = '' }
+            [pscustomobject]@{ Kind = 'File'; RelativePath = '~$b.xlsx'; Attributes = $script:Local; Length = [long]165; LastWriteTicks = [long]1; Message = '' }
+            [pscustomobject]@{ Kind = 'File'; RelativePath = 'cache.tmp\inside.bin'; Attributes = $script:OnlineOnly; Length = [long]9; LastWriteTicks = [long]1; Message = '' }
+        )
+        $result = Test-OneDrivePinned -Path $script:Folder -Exclude '~$*', '*.tmp' -IncludeFiles
+        $result.Passed | Should -BeTrue
+        $result.FileCount | Should -Be 2
+        @($result.Files).Count | Should -Be 2
+        $result.Files[0].RelativePath | Should -Be 'Plans\a.docx'
+        $result.Files[0].Length | Should -Be 5000000000
+        $result.Files[0].LastWriteTicks | Should -Be 638712345678901234
+        $result.Files[1].RelativePath | Should -Be 'b.xlsx'
+        $result.Files[1].Length | Should -Be 0
+    }
+
+    It 'lists only the files that passed: a file that is not kept on this device is an offender, not a file to copy' {
+        $script:Entries = @(
+            New-TestEntry Root '' $script:PinnedFolder
+            [pscustomobject]@{ Kind = 'File'; RelativePath = 'here.docx'; Attributes = $script:Pinned; Length = [long]10; LastWriteTicks = [long]1; Message = '' }
+            [pscustomobject]@{ Kind = 'File'; RelativePath = 'cloud.docx'; Attributes = $script:OnlineOnly; Length = [long]10; LastWriteTicks = [long]1; Message = '' }
+        )
+        $result = Test-OneDrivePinned -Path $script:Folder -IncludeFiles
+        $result.Passed | Should -BeFalse
+        @($result.Files | ForEach-Object { $_.RelativePath }) | Should -Be @('here.docx')
+    }
+
     It 'matches exclude patterns case-sensitively, as rsync will' {
         $script:Entries = @(
             New-TestEntry Root '' $script:PinnedFolder

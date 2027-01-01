@@ -16,6 +16,7 @@
         'Get-PinnedSyncPrerequisite'
         'Initialize-PinnedSyncSsh'
         'Invoke-PinnedSyncCommand'
+        'Invoke-PinnedSyncPush'
         'Remove-PinnedSyncConfiguration'
         'Test-OneDrivePinned'
     )

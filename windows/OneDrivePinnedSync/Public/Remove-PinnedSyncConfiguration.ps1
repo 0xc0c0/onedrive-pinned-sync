@@ -4,9 +4,10 @@ function Remove-PinnedSyncConfiguration {
     Removes a configuration, after asking.
 
     .DESCRIPTION
-    Interactive. Removes the configuration from the settings file and, if you agree, its
-    SSH key inside WSL. Nothing on the Linux host is touched: the copy that is already
-    there stays, and the last lines say how to remove the key from the host yourself.
+    Interactive. Removes the configuration from the settings file, with this computer's
+    record of what it pushed, and, if you agree, its SSH key inside WSL. Nothing on the
+    Linux host is touched: the copy that is already there stays, and the last lines say
+    how to remove the key from the host yourself.
 
     .PARAMETER Name
     The configuration to remove.
@@ -41,6 +42,8 @@ function Remove-PinnedSyncConfiguration {
 
     $remaining = @($file.Configurations | Where-Object { [string]$_.Name -ne [string]$configuration.Name })
     Save-PinnedSyncConfigFile -Path $file.Path -Configuration $remaining
+    # With it goes what this computer remembered about its pushes.
+    Remove-PushState -StateRoot (Get-PinnedSyncStateRoot -ConfigPath $file.Path) -Name ([string]$configuration.Name)
     Write-UserLine "Removed '$($configuration.Name)'."
 
     # The key inside WSL is of no use without the configuration, but deleting it is asked about.
