@@ -58,6 +58,17 @@ jobs:
       - name: Lint
         run: ./build/Invoke-Lint.ps1
 
+      # Windows has a setting that lets programs use paths longer than 260 characters.
+      # It is off on most computers and on in this image. The tool has to cope with such
+      # paths either way, so the tests run with it off. (A program reads the setting when
+      # it starts, so this reaches the tests below.)
+      - name: Turn the long-path setting of Windows off, as it is on most computers
+        run: |
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem'
+          "Before: $((Get-ItemProperty -Path $key -Name LongPathsEnabled -ErrorAction SilentlyContinue).LongPathsEnabled)"
+          Set-ItemProperty -Path $key -Name LongPathsEnabled -Value 0 -Type DWord
+          "After: $((Get-ItemProperty -Path $key -Name LongPathsEnabled).LongPathsEnabled)"
+
       - name: Test
         run: ./build/Invoke-Tests.ps1
 
@@ -126,10 +137,8 @@ jobs:
           Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
           Install-Module -Name Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99 -Scope CurrentUser -Force -SkipPublisherCheck
 
-      # Windows has a setting that lets programs use paths longer than 260 characters.
-      # It is off on most computers and may be on in this image. A push has to cope with
-      # such paths either way, so the tests run with it off. (A program reads the setting
-      # when it starts, so this reaches the tests below.)
+      # As in the job "windows": a push has to cope with paths longer than 260 characters
+      # without the setting of Windows that allows them.
       - name: Turn the long-path setting of Windows off, as it is on most computers
         run: |
           $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem'

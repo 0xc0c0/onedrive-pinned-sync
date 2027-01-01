@@ -217,6 +217,18 @@ Describe 'Get-PinnedSyncPrerequisite' {
             $check.Fix | Should -BeLike '*Always keep on this device*'
         }
 
+        It 'asks for action when a folder cannot be read, says which and why, and does not advise to keep files on the device' {
+            $script:Entries = @(
+                [pscustomobject]@{ Kind = 'Root'; RelativePath = ''; Attributes = 0x00080010; Message = '' }
+                [pscustomobject]@{ Kind = 'File'; RelativePath = 'fine.docx'; Attributes = 525344; Message = '' }
+                [pscustomobject]@{ Kind = 'Error'; RelativePath = 'Locked'; Attributes = 0; Message = 'Access is denied.' }
+            )
+            $check = Get-Check @(Get-PinnedSyncPrerequisite -ConfigPath $script:ConfigPath) 'pinned-files'
+            $check.Status | Should -Be 'ActionNeeded'
+            ($check.Detail -join "`n") | Should -BeLike '*1 folder(s) could not be read*Locked  (Unreadable: Access is denied.)*'
+            $check.Fix | Should -Be ''
+        }
+
         It 'asks for action when WSL cannot see the source folder' {
             $script:Inspect['visible'] = 'no'
             (Get-Check @(Get-PinnedSyncPrerequisite -ConfigPath $script:ConfigPath) 'wsl-source').Status | Should -Be 'ActionNeeded'

@@ -126,6 +126,11 @@ function New-PushManifest {
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     $own = $script:RemoteStateFolder
     $algorithm = New-Sha256
+    # On Windows, in the form that is not limited to 260 characters. That form is taken
+    # literally, so what is added to it has to use \ there, as the listing does.
+    $root = ConvertTo-ExtendedLengthPath -Path $Source
+    $separator = [System.IO.Path]::DirectorySeparatorChar
+    $otherSeparator = [System.IO.Path]::AltDirectorySeparatorChar
 
     try {
         foreach ($item in $all) {
@@ -155,7 +160,7 @@ function New-PushManifest {
                 continue
             }
 
-            $full = [System.IO.Path]::Combine($Source, $relative)
+            $full = [System.IO.Path]::Combine($root, $relative.Replace($otherSeparator, $separator))
             $size = [long]$item.Length
             $ticks = [long]$item.LastWriteTicks
             try {
@@ -180,7 +185,7 @@ function New-PushManifest {
                     $inFlux++
                 }
                 else {
-                    $problems.Add("A file could not be read: $path ($($cause.Message))")
+                    $problems.Add("A file could not be read: $path ($(ConvertFrom-ExtendedLengthPath -Text ([string]$cause.Message)))")
                 }
                 continue
             }

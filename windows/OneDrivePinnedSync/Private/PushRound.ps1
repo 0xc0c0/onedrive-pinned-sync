@@ -143,11 +143,17 @@ function Invoke-PushRound {
     }
     if (-not $gate.Passed) {
         foreach ($reason in @($gate.Reasons)) { Write-UserLine "  $reason" }
-        Show-PathList -Path @($gate.Offenders | ForEach-Object { "$($_.RelativePath)  ($($_.State))" })
-        Write-UserLine '  So nothing is copied: a copy made now would be missing files. In File Explorer, right-click'
-        Write-UserLine '  the folder, choose "Always keep on this device", wait for OneDrive to finish, and push again.'
+        Show-PathList -Path @(Format-PinnedCheckOffender -Offender $gate.Offenders)
+        $advice = Get-PinnedCheckAdvice -Gate $gate
+        if ($advice.NotKept) {
+            Write-UserLine '  So nothing is copied: a copy made now would be missing files. In File Explorer, right-click'
+            Write-UserLine '  the folder, choose "Always keep on this device", wait for OneDrive to finish, and push again.'
+        }
+        elseif ([int]$gate.Unreadable -gt 0) {
+            Write-UserLine '  So nothing is copied: a copy made now would be missing files.'
+        }
         Write-UserLine "  $untouched"
-        return (New-PushOutcome -Name $configurationName -Problem 'Not every file in the source is kept on this device.')
+        return (New-PushOutcome -Name $configurationName -Problem $advice.Problem)
     }
     Write-UserLine "  $(Format-Count $gate.FileCount), all kept on this device."
     foreach ($warning in @($gate.Warnings)) { Write-UserLine "  Note: $warning" }

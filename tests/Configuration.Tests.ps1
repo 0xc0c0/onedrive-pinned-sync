@@ -96,6 +96,19 @@ Describe 'Adding, changing and removing configurations' {
             @((Read-SavedFile).Configurations).Count | Should -Be 1
         }
 
+        It 'carries on, without that advice, when a folder in the chosen folder cannot be read' {
+            Mock -ModuleName OneDrivePinnedSync -CommandName Get-CloudFileEntry -MockWith {
+                [pscustomobject]@{ Kind = 'Root'; RelativePath = ''; Attributes = 0x00080010; Message = '' }
+                [pscustomobject]@{ Kind = 'File'; RelativePath = 'fine.docx'; Attributes = 525344; Message = '' }
+                [pscustomobject]@{ Kind = 'Error'; RelativePath = 'Locked'; Attributes = 0; Message = 'Access is denied.' }
+            }
+            Use-ScriptedConsole -Answer '1', '1', '', 'linux-host.example.org', '', 'you', '', '', 'n'
+            Add-PinnedSyncConfiguration -ConfigPath $script:ConfigPath | Out-Null
+            Get-ShownText | Should -BeLike '*1 folder(s) could not be read*The push will refuse to run until that is put right.*'
+            Get-ShownText | Should -Not -BeLike '*Always keep on this device*'
+            @((Read-SavedFile).Configurations).Count | Should -Be 1
+        }
+
         It 'shows a summary and saves nothing when the answer is no' {
             Use-ScriptedConsole -Answer '1', '1', '', 'linux-host.example.org', '', 'you', '', 'n'
             { Add-PinnedSyncConfiguration -ConfigPath $script:ConfigPath } | Should -Throw -ExceptionType ([System.OperationCanceledException])

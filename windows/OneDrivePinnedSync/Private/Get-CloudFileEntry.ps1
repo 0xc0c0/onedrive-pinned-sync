@@ -46,7 +46,9 @@ function Get-CloudFileEntry {
 
     $separators = @([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
     $resolved = (Resolve-Path -LiteralPath $Path).ProviderPath
-    $rootInfo = New-Object -TypeName System.IO.DirectoryInfo -ArgumentList $resolved
+    # On Windows, in the form that is not limited to 260 characters: every folder below is
+    # then listed through that form too, however long its path.
+    $rootInfo = New-Object -TypeName System.IO.DirectoryInfo -ArgumentList (ConvertTo-ExtendedLengthPath -Path $resolved)
     $rootFull = $rootInfo.FullName.TrimEnd($separators)
 
     [pscustomobject]@{
@@ -69,13 +71,16 @@ function Get-CloudFileEntry {
             $children = @($directory.GetFileSystemInfos())
         }
         catch {
+            # What the system said, not what PowerShell says about the call that failed.
+            $cause = $_.Exception
+            while ($null -ne $cause.InnerException) { $cause = $cause.InnerException }
             [pscustomobject]@{
                 Kind           = 'Error'
                 RelativePath   = $relativeDirectory
                 Attributes     = 0
                 Length         = [long]0
                 LastWriteTicks = [long]0
-                Message        = [string]$_.Exception.Message
+                Message        = ConvertFrom-ExtendedLengthPath -Text ([string]$cause.Message)
             }
             continue
         }

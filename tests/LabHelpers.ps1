@@ -221,6 +221,8 @@ function Use-LabSource {
     # with that count before each one: for a test in which something happens to the
     # source while a push is running. Call it at the start of each test that needs it.
     $script:LabThin = @()
+    # Folders the listing reports as not readable: relative path -> what the system said.
+    $script:LabUnreadable = @{}
     $script:LabListed = 0
     $script:LabBeforeListing = $null
 
@@ -239,6 +241,9 @@ function Use-LabSource {
             $attributes = 525344
             if ($script:LabThin -contains $relative.Replace('\', '/')) { $attributes = 5248544 }
             [pscustomobject]@{ Kind = 'File'; RelativePath = $relative; Attributes = $attributes; Length = [long]$item.Length; LastWriteTicks = [long]$item.LastWriteTimeUtc.Ticks; Message = '' }
+        }
+        foreach ($folder in @($script:LabUnreadable.Keys)) {
+            [pscustomobject]@{ Kind = 'Error'; RelativePath = [string]$folder; Attributes = 0; Length = [long]0; LastWriteTicks = [long]0; Message = [string]$script:LabUnreadable[$folder] }
         }
     }
 }

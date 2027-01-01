@@ -26,6 +26,8 @@ Nothing has been released yet. So far:
     `-AllowLargeDeletion`;
   - it starts again, once, if files change while it runs, and marks the copy as being
     changed until a push completes;
+  - it copies files whose path on Windows is longer than 260 characters, whether or not
+    the long-path setting of Windows is on;
   - `-Preview` says what a push would do without changing anything, and `-Thorough`
     compares every file by content.
 - `linux/pinned-sync-verify`, for the Linux host: checks a copy against the list that came

@@ -157,5 +157,11 @@ exactly what it touches.
   `\#ooo`, so that no name can break a line or pass for one of the helper's own.
 - Names and paths are compared character by character (`-ceq`, ordinal comparers), never
   the way Windows compares file names. The Linux host tells `Plan.txt` from `plan.txt`.
+- The source is listed and read through `ConvertTo-ExtendedLengthPath`
+  (`Private/ExtendedPath.ps1`), which writes a path as `\\?\C:\...`. Without that,
+  Windows PowerShell 5.1 cannot reach a path longer than 260 characters unless the
+  long-path setting of Windows is on, which it rarely is. CI turns the setting off before
+  the tests on Windows. In a test, make and remove such a path with .NET and that form, or
+  from inside WSL: PowerShell's own commands may not reach it.
 - Text shown to people: say what happened and what to do next, in plain words. Do not
   tell anyone to edit the settings file.

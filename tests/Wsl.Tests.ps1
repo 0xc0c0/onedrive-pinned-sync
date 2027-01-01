@@ -255,18 +255,28 @@ Describe 'A push from Windows, through WSL, to an SSH server inside the distribu
             return , $bytes
         }
 
+        function Get-LongForm {
+            # On Windows, a full path in the form that is not limited to 260 characters,
+            # so that the test reaches every file it made, whichever PowerShell runs it
+            # and whatever the long-path setting of Windows is.
+            param([string] $Path)
+            if ([System.IO.Path]::DirectorySeparatorChar -eq [char]'\') { return '\\?\' + $Path }
+            return $Path
+        }
+
         function Set-SourcePinned {
             # Marks the source folder and everything in it "Always keep on this device", as
             # OneDrive does: with a Windows attribute.
-            $items = @(Get-Item -LiteralPath $script:PushSource -Force) + @(Get-ChildItem -LiteralPath $script:PushSource -Recurse -Force -ErrorAction SilentlyContinue)
+            $root = Get-LongForm -Path $script:PushSource
+            $items = @($root) + @([System.IO.Directory]::GetFileSystemEntries($root, '*', [System.IO.SearchOption]::AllDirectories))
             foreach ($item in $items) {
                 try {
-                    $now = [int][System.IO.File]::GetAttributes($item.FullName)
-                    [System.IO.File]::SetAttributes($item.FullName, [System.Enum]::ToObject([System.IO.FileAttributes], ($now -bor 0x00080000)))
+                    $now = [int][System.IO.File]::GetAttributes($item)
+                    [System.IO.File]::SetAttributes($item, [System.Enum]::ToObject([System.IO.FileAttributes], ($now -bor 0x00080000)))
                 }
                 catch {
                     # Whether it took is seen in the listing, by the caller.
-                    Write-Verbose "The attribute could not be set on $($item.FullName): $($_.Exception.Message)"
+                    Write-Verbose "The attribute could not be set on ${item}: $($_.Exception.Message)"
                 }
             }
         }
