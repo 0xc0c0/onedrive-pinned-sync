@@ -1,12 +1,32 @@
-# The calls into WSL, for real: Windows, wsl.exe and a Linux distribution. Everything else
-# about the work inside the distribution is tested on Linux (EndToEnd.Tests.ps1 and
-# WslHelperScript.Tests.ps1); what only Windows can show is whether the request, its
-# values and the script get into the distribution, and the answer and exit code get back.
+# The calls into WSL, and a push, for real: Windows, wsl.exe and a Linux distribution.
 #
-# Runs only when PINNED_SYNC_WSL_TESTS is 1, because it works inside the distribution: it
-# creates one folder, ~/.config/onedrive-pinned-sync/zz-bridge-test-<random>, and removes
-# it again. It also creates and removes one folder under your Windows temporary folder.
-# It connects to nothing but port 1 on localhost, where nothing listens.
+# Runs only when PINNED_SYNC_WSL_TESTS is 1, because it works inside the distribution.
+#
+# The first part is about the calls. Everything else about the work inside the
+# distribution is tested on Linux (EndToEnd.Tests.ps1 and WslHelperScript.Tests.ps1); what
+# only Windows can show is whether the request, its values and the script get into the
+# distribution, and the answer and exit code get back. It creates one folder,
+# ~/.config/onedrive-pinned-sync/zz-bridge-test-<random>, and removes it again. It also
+# creates and removes one folder under your Windows temporary folder. It connects to
+# nothing but port 1 on localhost, where nothing listens.
+#
+# The second part pushes a folder on the Windows drive: the module, wsl.exe, and rsync and
+# ssh inside the distribution, reading the files where Windows keeps them. The Linux host
+# is stood in for by an SSH server that the test starts inside the same distribution, as
+# the account the distribution gives it, on a port of localhost that it asks the system
+# for. Everything that server needs is in one folder, /tmp/pinned-sync-zz-push-test-<random>,
+# and the key is restricted the way the setup restricts it. Afterwards the server is
+# stopped, and that folder, ~/.config/onedrive-pinned-sync/zz-push-test-<random> and a
+# folder under your Windows temporary folder are removed. (Where the distribution's
+# account is root, the empty folder /run/sshd is also created if it is missing: an SSH
+# server started by root insists on it.) This part needs sshd, rsync with rrsync, python3
+# and sha256sum inside the distribution, and skips itself without them; where
+# PINNED_SYNC_REQUIRE_LAB is 1, as in CI, that is an error instead.
+#
+# The copy is checked in ways that do not go through the tool: the files at the
+# destination are read with sha256sum and compared with what Get-FileHash says of the
+# source, the list the push left there is put to sha256sum --check, and
+# linux/pinned-sync-verify is run on the folder.
 
 BeforeDiscovery {
     $script:Enabled = ($env:PINNED_SYNC_WSL_TESTS -eq '1')
@@ -143,5 +163,541 @@ Describe 'Calls into a Linux distribution in WSL' -Skip:(-not $script:Enabled) {
         # Not ready (there is no Linux host), but it got to the end and said so.
         $LASTEXITCODE | Should -BeIn @(1, 2) -Because $text
         $text | Should -BeLike "*Configuration: $($script:Name)*``[  OK   ``] Source folder visible from WSL*Result: *"
+    }
+}
+
+Describe 'A push from Windows, through WSL, to an SSH server inside the distribution' -Skip:(-not $script:Enabled) {
+    BeforeAll {
+        $usable = @(InModuleScope OneDrivePinnedSync { Get-UsableDistribution })
+        if ($usable.Count -eq 0) {
+            throw 'PINNED_SYNC_WSL_TESTS is set, but WSL has no Linux distribution for this Windows account.'
+        }
+        $script:Distribution = [string]$usable[0].Name
+        $script:PushName = 'zz-push-test-{0}' -f [guid]::NewGuid().ToString('N').Substring(0, 8)
+        $script:PushRoot = Join-Path -Path (Join-Path -Path $env:LOCALAPPDATA -ChildPath 'Temp') -ChildPath "pinned-sync-$($script:PushName)"
+        # Named as the folders OneDrive syncs are, with letters beyond ASCII and with
+        # everything a shell might act on.
+        $script:PushSource = Join-Path -Path $script:PushRoot -ChildPath ('Team Site - Documents (it''s new; 100% & more) ' + [char]0x00FC + [char]0x2013 + [char]0x00E9)
+        $script:PushConfig = Join-Path -Path $script:PushRoot -ChildPath 'config.json'
+        $script:Starter = Join-Path -Path (Join-Path -Path (Split-Path -Parent $PSScriptRoot) -ChildPath 'windows') -ChildPath 'pinned-sync.cmd'
+        # Inside the distribution: everything the stand-in for the Linux host has.
+        $script:HostRoot = "/tmp/pinned-sync-$($script:PushName)"
+        $script:Copy = "$($script:HostRoot)/host-home/pinned-sync/$($script:PushName)"
+        $script:Server = $null
+        $script:Unusable = ''
+        $script:PinKept = $false
+        $script:PinSaid = $false
+        # The listing of a folder as the module does it, before any test stands in for it.
+        $script:RealListing = InModuleScope OneDrivePinnedSync { ${function:Get-CloudFileEntry} }
+
+        function Get-Sorted {
+            # In the order of the characters' numbers, as sort does in the C locale.
+            param([string[]] $Text = @())
+            $copy = [string[]]@($Text | Where-Object { $null -ne $_ })
+            [System.Array]::Sort([System.Array]$copy, [System.Collections.IComparer][System.StringComparer]::Ordinal)
+            return $copy
+        }
+
+        function ConvertTo-Quoted {
+            # One value, quoted for a POSIX shell.
+            param([Parameter(Mandatory = $true)] [string] $Value)
+            return "'" + $Value.Replace("'", "'\''") + "'"
+        }
+
+        function Invoke-InWsl {
+            # Runs a shell script inside the distribution. It is handed over the way the
+            # module hands over its own: on standard input, after a line that does nothing
+            # (see Get-WslHelperInput for why).
+            param(
+                [Parameter(Mandatory = $true)] [string[]] $Line,
+                # What reads the script.
+                [string[]] $Program = @('sh', '-s'),
+                [int] $TimeoutSeconds = 120
+            )
+            $text = ": 2>/dev/null`n" + ($Line -join "`n") + "`n"
+            InModuleScope OneDrivePinnedSync -Parameters @{ Distribution = $script:Distribution; Program = $Program; Text = $text; Limit = $TimeoutSeconds } {
+                Invoke-Wsl -ArgumentList (@('--distribution', $Distribution, '--exec') + $Program) -InputText $Text -TimeoutSeconds $Limit
+            }
+        }
+
+        function Get-Answer {
+            # The value a script printed as name=value; '' when it printed none.
+            param([Parameter(Mandatory = $true)] $Run, [Parameter(Mandatory = $true)] [string] $Name)
+            foreach ($line in @($Run.Output)) {
+                if (([string]$line).StartsWith("$Name=", [System.StringComparison]::Ordinal)) { return ([string]$line).Substring($Name.Length + 1) }
+            }
+            return ''
+        }
+
+        function Get-ServerLog {
+            # The last of what the SSH server wrote down, for the message of a failed test.
+            return ((Invoke-InWsl -Line @("tail -n 60 $(ConvertTo-Quoted "$($script:HostRoot)/sshd.log") 2>&1")).Output -join "`n")
+        }
+
+        function Set-SourceFile {
+            # Writes a file below the source folder, with exactly the given bytes in it.
+            param([Parameter(Mandatory = $true)] [string] $RelativePath, [byte[]] $Bytes = @())
+            $full = Join-Path -Path $script:PushSource -ChildPath $RelativePath
+            [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($full))
+            [System.IO.File]::WriteAllBytes($full, $Bytes)
+        }
+
+        function Get-TextBytes {
+            param([Parameter(Mandatory = $true)] [string] $Text)
+            return , [System.Text.Encoding]::UTF8.GetBytes($Text)
+        }
+
+        function Get-NoiseBytes {
+            # Bytes that no compression or pattern matching can make anything of.
+            param([Parameter(Mandatory = $true)] [int] $Count, [Parameter(Mandatory = $true)] [int] $Seed)
+            $bytes = New-Object -TypeName 'byte[]' -ArgumentList $Count
+            (New-Object -TypeName System.Random -ArgumentList $Seed).NextBytes($bytes)
+            return , $bytes
+        }
+
+        function Set-SourcePinned {
+            # Marks the source folder and everything in it "Always keep on this device", as
+            # OneDrive does: with a Windows attribute.
+            $items = @(Get-Item -LiteralPath $script:PushSource -Force) + @(Get-ChildItem -LiteralPath $script:PushSource -Recurse -Force -ErrorAction SilentlyContinue)
+            foreach ($item in $items) {
+                try {
+                    $now = [int][System.IO.File]::GetAttributes($item.FullName)
+                    [System.IO.File]::SetAttributes($item.FullName, [System.Enum]::ToObject([System.IO.FileAttributes], ($now -bor 0x00080000)))
+                }
+                catch {
+                    # Whether it took is seen in the listing, by the caller.
+                    Write-Verbose "The attribute could not be set on $($item.FullName): $($_.Exception.Message)"
+                }
+            }
+        }
+
+        function Use-PinnedSource {
+            # Has every file in the source count as kept on this device. Call it in each
+            # test that pushes, after the last change to the source.
+            #
+            # A file system may not keep that attribute on a file outside a folder that
+            # OneDrive syncs. Then the listing is still the module's own, of the real
+            # folder, and only the attribute is added to what it reports.
+            Set-SourcePinned
+            $script:PinKept = [bool](Test-OneDrivePinned -Path $script:PushSource).Passed
+            if (-not $script:PinSaid) {
+                Write-Host "      The 'always keep on this device' attribute, set on ordinary files here, is kept: $($script:PinKept)"
+                $script:PinSaid = $true
+            }
+            if (-not $script:PinKept) {
+                Mock -ModuleName OneDrivePinnedSync -CommandName Get-CloudFileEntry -MockWith {
+                    foreach ($entry in @(& $script:RealListing -Path $Path)) {
+                        if ($entry.Kind -ne 'Error' -and $entry.Kind -ne 'Link') { $entry.Attributes = ([int]$entry.Attributes) -bor 0x00080000 }
+                        $entry
+                    }
+                }
+            }
+        }
+
+        function Get-ExpectedCopy {
+            # What the copy must hold, as "checksum  path" lines: every file in the source
+            # but the names the configuration skips, with the checksum that PowerShell's
+            # own Get-FileHash gives it.
+            $root = $script:PushSource
+            $lines = @(
+                foreach ($item in @(Get-ChildItem -LiteralPath $root -Recurse -Force -File)) {
+                    if ($item.Name -like '~$*' -or $item.Name -like '*.tmp' -or $item.Name -eq 'desktop.ini' -or $item.Name -eq 'Thumbs.db') { continue }
+                    $relative = $item.FullName.Substring($root.Length).TrimStart('\', '/').Replace('\', '/')
+                    '{0}  {1}' -f (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $relative
+                }
+            )
+            return (Get-Sorted -Text $lines)
+        }
+
+        function Get-ExpectedFolder {
+            # The folders those files are in.
+            param([string[]] $Line = @())
+            $folders = New-Object -TypeName 'System.Collections.Generic.HashSet[string]' -ArgumentList ([System.StringComparer]::Ordinal)
+            foreach ($item in $Line) {
+                $path = $item.Substring(66)
+                $slash = $path.IndexOf('/')
+                while ($slash -ge 0) {
+                    [void]$folders.Add($path.Substring(0, $slash))
+                    $slash = $path.IndexOf('/', $slash + 1)
+                }
+            }
+            return (Get-Sorted -Text @($folders))
+        }
+
+        function Get-CopyState {
+            # What the destination folder holds, as programs that are not this tool's see
+            # it from inside the distribution.
+            $run = Invoke-InWsl -TimeoutSeconds 300 -Line @(
+                "cd $(ConvertTo-Quoted $script:Copy) || exit 9"
+                'find . -type f ! -path "./.pinned-sync/*" -exec sha256sum {} + | sed "s|  \./|  |"'
+                'find . -mindepth 1 -type d ! -path "./.pinned-sync" ! -path "./.pinned-sync/*" | sed "s|^\./|folder=|"'
+                'find .pinned-sync -mindepth 1 | sed "s|^|own=|"'
+                'sha256sum --check --strict --quiet .pinned-sync/manifest >/dev/null 2>&1; echo "checked=$?"'
+                'echo "seconds=$(stat -c %Y minutes.txt 2>/dev/null)"'
+                "said=`$(python3 $(ConvertTo-Quoted $script:Verifier) . 2>&1); echo `"verified=`$?`""
+                'printf "%s\n" "$said" | sed "s|^|report=|"'
+                'echo "end=yes"'
+            )
+            $lines = @($run.Output | ForEach-Object { [string]$_ })
+            return [pscustomobject]@{
+                Complete = ($lines -contains 'end=yes')
+                Files    = @(Get-Sorted -Text @($lines | Where-Object { $_ -cmatch '^[0-9a-f]{64}  ' }))
+                Folders  = @(Get-Sorted -Text @($lines | Where-Object { $_.StartsWith('folder=') } | ForEach-Object { $_.Substring(7) }))
+                Own      = @(Get-Sorted -Text @($lines | Where-Object { $_.StartsWith('own=') } | ForEach-Object { $_.Substring(4) }))
+                Checked  = (Get-Answer -Run $run -Name 'checked')
+                Verified = (Get-Answer -Run $run -Name 'verified')
+                Seconds  = (Get-Answer -Run $run -Name 'seconds')
+                Report   = (@($lines | Where-Object { $_.StartsWith('report=') } | ForEach-Object { $_.Substring(7) }) -join "`n")
+                Said     = ($lines -join "`n")
+            }
+        }
+
+        function Invoke-TestPush {
+            # Pushes, and leaves in Get-ShownText only what this push had to say.
+            param([switch] $Preview)
+            $script:Shown.Clear()
+            Invoke-PinnedSyncPush -Name $script:PushName -ConfigPath $script:PushConfig -Preview:$Preview
+        }
+
+        # ---- What the stand-in for the Linux host needs inside the distribution ---------
+        $look = Invoke-InWsl -Line @(
+            'for tool in rsync rrsync ssh ssh-keygen ssh-keyscan python3 sha256sum find sed stat; do'
+            '    command -v "$tool" >/dev/null 2>&1 || echo "missing=$tool"'
+            'done'
+            '[ -x /usr/sbin/sshd ] || command -v sshd >/dev/null 2>&1 || echo "missing=sshd"'
+            'echo "looked=yes"'
+        )
+        if (@($look.Output) -notcontains 'looked=yes') {
+            throw "The Linux distribution did not run a script: exit code $($look.ExitCode), $($look.Output -join ' | ')"
+        }
+        $missing = @($look.Output | Where-Object { $_ -like 'missing=*' } | ForEach-Object { ([string]$_).Substring(8) })
+        if ($missing.Count -gt 0) {
+            $script:Unusable = "the Linux distribution has no $($missing -join ', '), which the stand-in for the Linux host needs"
+            if ($env:PINNED_SYNC_REQUIRE_LAB -eq '1') {
+                throw "PINNED_SYNC_REQUIRE_LAB is set, but the push cannot be tested here: $($script:Unusable)."
+            }
+            return
+        }
+
+        # ---- The SSH server ---------------------------------------------------------------
+        $start = Invoke-InWsl -Line @(
+            'set -eu'
+            "root=$(ConvertTo-Quoted $script:HostRoot)"
+            'mkdir "$root" "$root/host-home"'
+            'chmod 700 "$root"'
+            'port=$(python3 -c ''import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'')'
+            'ssh-keygen -q -t ed25519 -N "" -f "$root/host_key"'
+            'server=/usr/sbin/sshd'
+            '[ -x "$server" ] || server=$(command -v sshd)'
+            '# Without PAM, the server turns away an account whose password is locked.'
+            'pam=no'
+            'if [ "$(id -u)" = 0 ] && grep -q "^root:!" /etc/shadow 2>/dev/null; then pam=yes; fi'
+            '{'
+            '    echo "Port $port"'
+            '    echo "ListenAddress 127.0.0.1"'
+            '    echo "PidFile $root/sshd.pid"'
+            '    echo "AuthorizedKeysFile $root/host-home/.ssh/authorized_keys"'
+            '    echo "PasswordAuthentication no"'
+            '    echo "KbdInteractiveAuthentication no"'
+            '    echo "UsePAM $pam"'
+            '    echo "StrictModes no"'
+            '    echo "LogLevel VERBOSE"'
+            '    echo "HostKey $root/host_key"'
+            '} > "$root/sshd_config"'
+            'if [ "$(id -u)" = 0 ]; then'
+            '    echo "PermitRootLogin prohibit-password" >> "$root/sshd_config"'
+            '    # Started by root, the server insists on this folder.'
+            '    mkdir -p /run/sshd'
+            'fi'
+            '# Servers older than OpenSSH 9.8 do not count refused connections, and do not know'
+            '# the setting that turns the counting off.'
+            'cp "$root/sshd_config" "$root/sshd_config.try"'
+            'echo "PerSourcePenalties no" >> "$root/sshd_config.try"'
+            'if "$server" -t -f "$root/sshd_config.try" 2>/dev/null; then'
+            '    mv "$root/sshd_config.try" "$root/sshd_config"'
+            'else'
+            '    rm -f "$root/sshd_config.try"'
+            'fi'
+            '"$server" -t -f "$root/sshd_config"'
+            'echo "port=$port"'
+            'echo "account=$(id -un)"'
+            'echo "server=$server"'
+        )
+        $script:Port = 0
+        [void][int]::TryParse((Get-Answer -Run $start -Name 'port'), [ref]$script:Port)
+        $script:Account = Get-Answer -Run $start -Name 'account'
+        $program = Get-Answer -Run $start -Name 'server'
+        if ($start.ExitCode -ne 0 -or $script:Port -le 0 -or $script:Account -eq '' -or $program -notlike '/*') {
+            throw "The SSH server inside the distribution could not be prepared: exit code $($start.ExitCode), $($start.Output -join ' | ')"
+        }
+
+        # It runs in the foreground of a wsl.exe of its own, so that the distribution has
+        # something to stay up for, and with a window of its own (one that is not shown),
+        # so that it holds on to nothing of this process.
+        $script:Server = Start-Process -FilePath 'wsl.exe' -WindowStyle Hidden -PassThru -ArgumentList @(
+            '--distribution', $script:Distribution, '--exec', $program, '-D', '-f', "$($script:HostRoot)/sshd_config", '-E', "$($script:HostRoot)/sshd.log"
+        )
+        # The server says in its log when it is ready. Trying a connection instead would be
+        # a connection that does not sign in, which a server may count against this computer.
+        $listening = $false
+        for ($attempt = 0; $attempt -lt 80 -and -not $listening -and -not $script:Server.HasExited; $attempt++) {
+            Start-Sleep -Milliseconds 250
+            $seen = Invoke-InWsl -Line @("grep -c 'Server listening on' $(ConvertTo-Quoted "$($script:HostRoot)/sshd.log") 2>/dev/null || true")
+            $listening = (($seen.Output -join '') -match '^[1-9]')
+        }
+        if (-not $listening) {
+            throw "The SSH server inside the distribution did not start: $(Get-ServerLog)"
+        }
+
+        # ---- The source folder, on the Windows drive ------------------------------------
+        New-Item -Path $script:PushSource -ItemType Directory -Force | Out-Null
+        Set-SourceFile -RelativePath 'minutes.txt' -Bytes (Get-TextBytes -Text "minutes of the meeting`r`n")
+        Set-SourceFile -RelativePath '#starts with a hash.txt' -Bytes (Get-TextBytes -Text 'rsync takes a line that starts like this for a comment')
+        Set-SourceFile -RelativePath ' starts with a space.txt' -Bytes (Get-TextBytes -Text 'a space in front')
+        Set-SourceFile -RelativePath ("General\Plan d'" + [char]0x00E9 + 'quipe (final) & 100%.docx') -Bytes (Get-NoiseBytes -Count 200000 -Seed 1)
+        Set-SourceFile -RelativePath 'General\Minutes 2026\notes [1].txt' -Bytes (Get-TextBytes -Text 'notes')
+        Set-SourceFile -RelativePath 'General\empty.txt'
+        Set-SourceFile -RelativePath 'General\big.bin' -Bytes (Get-NoiseBytes -Count 3000000 -Seed 2)
+        Set-SourceFile -RelativePath 'Old\gone soon.txt' -Bytes (Get-TextBytes -Text 'to be deleted')
+        Set-SourceFile -RelativePath 'Old\also [gone].txt' -Bytes (Get-TextBytes -Text 'to be deleted as well')
+        # Two names the configuration skips, and a folder with nothing in it.
+        Set-SourceFile -RelativePath '~$lock.docx' -Bytes (Get-TextBytes -Text 'what Office leaves while a document is open')
+        Set-SourceFile -RelativePath 'General\Thumbs.db' -Bytes (Get-TextBytes -Text 'thumbnails')
+        New-Item -Path (Join-Path -Path $script:PushSource -ChildPath 'Empty folder') -ItemType Directory -Force | Out-Null
+        # A time of last change that is certainly not the time of this test.
+        $changed = [System.DateTime]::new(2026, 3, 4, 5, 6, 7, [System.DateTimeKind]::Utc)
+        [System.IO.File]::SetLastWriteTimeUtc((Join-Path -Path $script:PushSource -ChildPath 'minutes.txt'), $changed)
+        $script:MinutesSeconds = [string]([System.DateTimeOffset]$changed).ToUnixTimeSeconds()
+
+        # ---- The configuration, set up as the setup does it -------------------------------
+        $key = Invoke-Helper -Verb 'key' -Argument @($script:PushName)
+        $scan = Invoke-Helper -Verb 'scan' -Argument @($script:PushName, '127.0.0.1', [string]$script:Port)
+        $trust = Invoke-Helper -Verb 'trust' -Argument @($script:PushName)
+        foreach ($step in $key, $scan, $trust) {
+            if ($step.ExitCode -ne 0) { throw "SSH could not be set up inside the distribution: $(Get-Said $step) $(Get-ServerLog)" }
+        }
+        $configuration = New-TestConfiguration -Name $script:PushName -Source $script:PushSource -Library $script:PushSource -RemoteHost '127.0.0.1' `
+            -RemotePort $script:Port -RemoteUser $script:Account -RemotePath "pinned-sync/$($script:PushName)" -WslDistribution $script:Distribution
+        Save-TestConfiguration -Path $script:PushConfig -Configuration @($configuration)
+
+        # The commands the setup shows for the Linux host, run where a person would paste
+        # them: on the "Linux host", whose home folder here is the one under /tmp.
+        $commands = InModuleScope OneDrivePinnedSync -Parameters @{ Configuration = $configuration; PublicKey = (Get-Value $key 'public') } {
+            Get-RemoteSetupScript -Configuration $Configuration -PublicKey $PublicKey
+        }
+        $prepared = Invoke-InWsl -Line @($commands.TrimEnd("`n")) -Program @('env', "HOME=$($script:HostRoot)/host-home", 'sh', '-s')
+        if ($prepared.ExitCode -ne 0 -or ($prepared.Output -join "`n") -notlike '*Ready. This key can now only write into*') {
+            throw "The commands for the Linux host did not work: exit code $($prepared.ExitCode), $($prepared.Output -join ' | ')"
+        }
+
+        # linux/pinned-sync-verify, where the distribution sees it.
+        $verifier = Join-Path -Path (Join-Path -Path (Split-Path -Parent $PSScriptRoot) -ChildPath 'linux') -ChildPath 'pinned-sync-verify'
+        $script:Verifier = [string](@((Invoke-InWsl -Line @("wslpath -u $(ConvertTo-Quoted $verifier)")).Output) | Select-Object -First 1)
+        if ($script:Verifier -notlike '/*') { throw "The distribution cannot find $verifier" }
+    }
+
+    AfterAll {
+        if ($script:Distribution -and $script:HostRoot -like '/tmp/pinned-sync-zz-push-test-*') {
+            # Only the server this test started, and only the folder it made.
+            $pidFile = ConvertTo-Quoted "$($script:HostRoot)/sshd.pid"
+            Invoke-InWsl -Line @("if [ -s $pidFile ]; then kill `"`$(cat $pidFile)`" 2>/dev/null || true; fi") | Out-Null
+            if ($null -ne $script:Server) {
+                if (-not $script:Server.WaitForExit(10000)) {
+                    Stop-Process -Id $script:Server.Id -Force -ErrorAction SilentlyContinue
+                }
+            }
+            Invoke-InWsl -Line @("rm -rf $(ConvertTo-Quoted $script:HostRoot)") | Out-Null
+            Invoke-Helper -Verb 'remove' -Argument @($script:PushName) | Out-Null
+        }
+        if ($script:PushRoot -and (Test-Path -LiteralPath $script:PushRoot)) {
+            Remove-Item -LiteralPath $script:PushRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'signs in to the SSH server with the key made inside the distribution, which may only write into the one folder' {
+        if ($script:Unusable) { Set-ItResult -Skipped -Because $script:Unusable; return }
+
+        $run = Invoke-Helper -Verb 'login' -Argument @($script:PushName, '127.0.0.1', [string]$script:Port, $script:Account)
+        Get-Value $run 'login' | Should -Be 'ok' -Because ((Get-Said $run) + "`n" + (Get-ServerLog))
+    }
+
+    It 'refuses, from the starter script, to push files that are not set to stay on this device, and leaves the destination alone' {
+        if ($script:Unusable) { Set-ItResult -Skipped -Because $script:Unusable; return }
+
+        # Files made the ordinary way are on this device, but nothing says that they will
+        # stay: a folder that OneDrive syncs would be free to make them online-only.
+        $output = @(& $script:Starter push $script:PushName -ConfigPath $script:PushConfig 2>&1)
+        $text = $output -join "`n"
+        $LASTEXITCODE | Should -Be 1 -Because $text
+        $text | Should -BeLike '*9 file(s) are on this device but not set to always stay on it.*Nothing was changed at the destination.*Not pushed: Not every file in the source is kept on this device.*'
+
+        $state = Get-CopyState
+        $state.Complete | Should -BeTrue -Because $state.Said
+        $state.Files | Should -BeNullOrEmpty
+        $state.Own | Should -BeExactly @('.pinned-sync/target')
+    }
+
+    It 'copies every file, and the copy holds what the source holds' {
+        if ($script:Unusable) { Set-ItResult -Skipped -Because $script:Unusable; return }
+        Use-ScriptedConsole
+        Use-PinnedSource
+        $expected = @(Get-ExpectedCopy)
+        $expected.Count | Should -Be 9
+
+        $outcome = Invoke-TestPush
+        $text = Get-ShownText
+        $outcome.Pushed | Should -BeTrue -Because ($text + "`n" + (Get-ServerLog))
+        $outcome.FileCount | Should -Be 9
+        $outcome.Copied | Should -Be 9 -Because $text
+        $outcome.Deleted | Should -Be 0
+        @($outcome.Extra).Count | Should -Be 0 -Because $text
+
+        $state = Get-CopyState
+        $state.Complete | Should -BeTrue -Because $state.Said
+        # Every file, each with the content it has on Windows, and nothing else: not the
+        # names the configuration skips, and not the folder with nothing in it.
+        $state.Files | Should -BeExactly $expected
+        $state.Folders | Should -BeExactly @(Get-ExpectedFolder -Line $expected)
+        $state.Own | Should -BeExactly @('.pinned-sync/manifest', '.pinned-sync/status', '.pinned-sync/target', '.pinned-sync/tmp')
+        # The list the push left there agrees with the files, for sha256sum and for the checker.
+        $state.Checked | Should -Be '0' -Because $state.Said
+        $state.Verified | Should -Be '0' -Because $state.Report
+        $state.Report | Should -BeLike "*its SHA-256    $($outcome.ManifestSha256)*VERIFIED by content: the folder holds what the list says*"
+        # And a file keeps the time of its last change.
+        $state.Seconds | Should -Be $script:MinutesSeconds
+    }
+
+    It 'copies nothing when nothing has changed' {
+        if ($script:Unusable) { Set-ItResult -Skipped -Because $script:Unusable; return }
+        Use-ScriptedConsole
+        Use-PinnedSource
+
+        $outcome = Invoke-TestPush
+        $text = Get-ShownText
+        $outcome.Pushed | Should -BeTrue -Because $text
+        # Which it can only say if the time of each file, as Windows has it, is the time
+        # the copy got.
+        $outcome.Copied | Should -Be 0 -Because $text
+        $outcome.Deleted | Should -Be 0 -Because $text
+        $text | Should -BeLike '*0 new, 0 changed, 0 no longer in the source.*Nothing to copy: every file was there already, with the same size and time.*Done.*'
+    }
+
+    It 'copies what changed, also where neither size nor time shows it, and deletes what is gone' {
+        if ($script:Unusable) { Set-ItResult -Skipped -Because $script:Unusable; return }
+        Use-ScriptedConsole
+
+        # A file whose content changes while its size and the time of its last change stay.
+        $big = Join-Path -Path $script:PushSource -ChildPath 'General\big.bin'
+        $before = [System.IO.File]::GetLastWriteTimeUtc($big)
+        [System.IO.File]::WriteAllBytes($big, (Get-NoiseBytes -Count 3000000 -Seed 3))
+        [System.IO.File]::SetLastWriteTimeUtc($big, $before)
+        # One that grows, one that is new, and a folder that goes with all that is in it.
+        [System.IO.File]::AppendAllText((Join-Path -Path $script:PushSource -ChildPath 'minutes.txt'), 'and one line more')
+        Set-SourceFile -RelativePath ('General\New ' + [char]0x00E9 + '.txt') -Bytes (Get-TextBytes -Text 'new')
+        Remove-Item -LiteralPath (Join-Path -Path $script:PushSource -ChildPath 'Old') -Recurse -Force
+        Use-PinnedSource
+        $expected = @(Get-ExpectedCopy)
+        $expected.Count | Should -Be 8
+
+        $outcome = Invoke-TestPush
+        $text = Get-ShownText
+        $outcome.Pushed | Should -BeTrue -Because ($text + "`n" + (Get-ServerLog))
+        $outcome.Copied | Should -Be 3 -Because $text
+        $outcome.Deleted | Should -Be 2 -Because $text
+        $text | Should -BeLike '*1 new, 2 changed, 2 no longer in the source.*2 files deleted.*3 files copied; the other 5 were there already*'
+
+        $state = Get-CopyState
+        $state.Complete | Should -BeTrue -Because $state.Said
+        $state.Files | Should -BeExactly $expected
+        $state.Folders | Should -BeExactly @(Get-ExpectedFolder -Line $expected)
+        $state.Folders | Should -Not -Contain 'Old'
+        $state.Checked | Should -Be '0' -Because $state.Said
+        $state.Verified | Should -Be '0' -Because $state.Report
+    }
+
+    It 'says in a preview that nothing would change, and changes nothing' {
+        if ($script:Unusable) { Set-ItResult -Skipped -Because $script:Unusable; return }
+        Use-ScriptedConsole
+        Use-PinnedSource
+        $before = Get-CopyState
+
+        $outcome = Invoke-TestPush -Preview
+        $text = Get-ShownText
+        $outcome.Problem | Should -Be '' -Because $text
+        $outcome.Preview | Should -BeTrue
+        $outcome.Copied | Should -Be 0 -Because $text
+        $outcome.Deleted | Should -Be 0 -Because $text
+        $text | Should -BeLike '*A push now would copy 0 files and delete 0 files.*This was a preview. Nothing was changed.*'
+        (Get-CopyState).Said | Should -BeExactly $before.Said
+    }
+
+    It 'pushes from the starter script, in a console of its own' {
+        if ($script:Unusable) { Set-ItResult -Skipped -Because $script:Unusable; return }
+        Use-ScriptedConsole
+        Use-PinnedSource
+        if (-not $script:PinKept) {
+            # In a console of its own nothing can stand in for the listing.
+            Set-ItResult -Skipped -Because 'the file system here does not keep the "always keep on this device" attribute on a file outside a folder that OneDrive syncs'
+            return
+        }
+        Set-SourceFile -RelativePath 'from the starter.txt' -Bytes (Get-TextBytes -Text 'one more')
+        Set-SourcePinned
+
+        $output = @(& $script:Starter push $script:PushName -ConfigPath $script:PushConfig 2>&1)
+        $text = $output -join "`n"
+        $LASTEXITCODE | Should -Be 0 -Because $text
+        $text | Should -BeLike '*9 files, all kept on this device.*1 new, 0 changed, 0 no longer in the source.*1 file copied; the other 8 were there already*Done. The copy holds what the source holds, 9 files*'
+
+        $state = Get-CopyState
+        $state.Files | Should -BeExactly @(Get-ExpectedCopy)
+        $state.Verified | Should -Be '0' -Because $state.Report
+    }
+
+    It 'copies a file whose path on Windows is longer than 260 characters' {
+        if ($script:Unusable) { Set-ItResult -Skipped -Because $script:Unusable; return }
+        Use-ScriptedConsole
+        # What the source holds so far, worked out while every path in it is still short.
+        $expected = @(Get-ExpectedCopy)
+
+        # Libraries have such paths: the folder OneDrive syncs to is already deep, and
+        # people give folders and documents long names. The file is made from inside the
+        # distribution, which knows no such limit, so that making it does not depend on
+        # the very thing that is being tested.
+        $folders = @(
+            ('A folder with a long name ' + ('a' * 60))
+            ('and another inside it ' + ('b' * 60))
+            ('and a third one ' + ('c' * 60))
+        )
+        $relative = ($folders -join '/') + '/a file at the very end of it.txt'
+        ($script:PushSource.Length + 1 + $relative.Length) | Should -BeGreaterThan 300
+        try {
+            $made = Invoke-InWsl -Line @(
+                'set -eu'
+                "source=`$(wslpath -u $(ConvertTo-Quoted $script:PushSource))"
+                "mkdir -p `"`$source/$($folders -join '/')`""
+                "printf 'deep down' > `"`$source/$relative`""
+                'echo "made=yes"'
+            )
+            Get-Answer -Run $made -Name 'made' | Should -Be 'yes' -Because ($made.Output -join ' | ')
+            Use-PinnedSource
+            # The SHA-256 of the nine characters "deep down".
+            $expected = @(Get-Sorted -Text (@($expected) + @('12ce100854fa31ea8a940e768b03aafbbda1374d2eb42d980aee0a494ba0ce06  ' + $relative)))
+
+            $outcome = Invoke-TestPush
+            $text = Get-ShownText
+            $outcome.Pushed | Should -BeTrue -Because $text
+            $outcome.Copied | Should -Be 1 -Because $text
+
+            $state = Get-CopyState
+            $state.Files | Should -BeExactly $expected
+            $state.Verified | Should -Be '0' -Because $state.Report
+        }
+        finally {
+            # Removed the way it was made: not every PowerShell can remove it.
+            Invoke-InWsl -Line @(
+                "source=`$(wslpath -u $(ConvertTo-Quoted $script:PushSource)) || exit 1"
+                "rm -rf `"`$source/$($folders[0])`""
+            ) | Out-Null
+        }
     }
 }
