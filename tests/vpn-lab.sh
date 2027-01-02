@@ -117,9 +117,19 @@ EOF
         sleep 1
     done
 
-    # What stands in for the Linux host: something that answers, behind the tunnel.
-    ip netns exec "$space" python3 -m http.server 8077 --bind 192.0.2.77 --directory "$dir/www" >/dev/null 2>&1 &
-    echo "$!" > "$dir/listener.pid"
+    # What stands in for the Linux host: something that answers, behind the tunnel. It
+    # gets a session of its own and nothing of this one's to hold on to: inside WSL, a
+    # program that is left running in the session that started it ends with that session.
+    # (It notes its own number, which is the number it keeps.)
+    # shellcheck disable=SC2016 # the inner shell is to read these, not this one
+    ip netns exec "$space" setsid sh -c 'echo "$$" > "$1/listener.pid"; exec python3 -m http.server 8077 --bind 192.0.2.77 --directory "$1/www"' sh "$dir" \
+        </dev/null >/dev/null 2>&1 &
+    waited=0
+    until [ -s "$dir/listener.pid" ]; do
+        waited=$((waited + 1))
+        [ "$waited" -le 20 ] || { echo "error=the listener behind the tunnel did not start"; exit 1; }
+        sleep 1
+    done
 
     {
         echo '# A profile as a person has one: for a desktop client that sends everything'

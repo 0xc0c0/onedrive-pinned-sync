@@ -1049,6 +1049,11 @@ Describe 'A VPN tunnel inside the distribution, to an OpenVPN server set up ther
             return [int](Get-RootAnswer -Run $run -Name 'clients')
         }
 
+        # Something for the distribution to stay up for while these tests run: WSL stops
+        # a distribution in which nothing is running that a wsl.exe is waiting for, and
+        # with it the VPN server that is set up below.
+        $script:VpnKeeper = Start-Process -FilePath 'wsl.exe' -WindowStyle Hidden -PassThru -ArgumentList @('--distribution', $script:Distribution, '--exec', 'sleep', '3600')
+
         # OpenVPN, installed the way the tool installs it, if it is not there yet.
         $have = Invoke-AsRoot -Line @('command -v openvpn >/dev/null 2>&1 && echo "have=yes" || echo "have=no"')
         if ((Get-RootAnswer -Run $have -Name 'have') -ne 'yes') {
@@ -1086,6 +1091,9 @@ Describe 'A VPN tunnel inside the distribution, to an OpenVPN server set up ther
             InModuleScope OneDrivePinnedSync -Parameters @{ Distribution = $script:Distribution; Name = $script:VpnName } {
                 Invoke-WslHelper -Distribution $Distribution -AsRoot -Verb 'vpn-remove' -Argument @($Name) -TimeoutSeconds 60
             } | Out-Null
+        }
+        if ($null -ne $script:VpnKeeper -and -not $script:VpnKeeper.HasExited) {
+            Stop-Process -Id $script:VpnKeeper.Id -Force -ErrorAction SilentlyContinue
         }
     }
 
