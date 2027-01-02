@@ -586,9 +586,13 @@ Describe 'A real task in the Windows Task Scheduler' -Skip:(-not $script:OnWindo
         $script:RealName = InModuleScope OneDrivePinnedSync -Parameters @{ ConfigPath = $script:RealConfig } { Get-ScheduledTaskName -ConfigPath $ConfigPath }
 
         function Test-TaskKnown {
-            # Whether Windows' own command for tasks finds it.
-            $null = & schtasks.exe /Query /TN $script:RealName 2>&1
-            return ($LASTEXITCODE -eq 0)
+            # Whether Windows' own command for tasks finds it. (Run through the module's
+            # own way of running a program: in Windows PowerShell, what a program writes
+            # as an error would otherwise stop the test.)
+            $run = InModuleScope OneDrivePinnedSync -Parameters @{ Name = $script:RealName } {
+                Invoke-NativeCommand -FilePath 'schtasks.exe' -ArgumentList @('/Query', '/TN', $Name) -TimeoutSeconds 60
+            }
+            return ($run.ExitCode -eq 0)
         }
     }
 
@@ -620,7 +624,9 @@ Describe 'A real task in the Windows Task Scheduler' -Skip:(-not $script:OnWindo
         $task = InModuleScope OneDrivePinnedSync -Parameters @{ Name = $script:RealName } { Get-TaskSchedulerTask -Name $Name }
         $xml = [xml]$task.Xml
         $xml.Task.Principals.Principal.LogonType | Should -Be 'InteractiveToken'
-        $xml.Task.Principals.Principal.RunLevel | Should -Be 'LeastPrivilege'
+        # Windows leaves the level of rights out when it is the least, which it is.
+        $xml.Task.Principals.Principal.RunLevel | Should -BeIn @($null, 'LeastPrivilege')
+        $xml.Task.Principals.Principal.UserId | Should -Be (InModuleScope OneDrivePinnedSync { Get-CurrentUserSid })
         $xml.Task.Triggers.TimeTrigger.Repetition.Interval | Should -Be 'PT4H'
         $xml.Task.Actions.Exec.Command | Should -BeLike '*conhost.exe'
         $xml.Task.Actions.Exec.Command | Should -Exist
