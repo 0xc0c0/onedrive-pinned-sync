@@ -15,7 +15,11 @@ Nothing has been released yet. So far:
     if that folder already has files in it;
   - `list`, `edit` and `remove` manage the configurations, of which there can be several;
   - `check` reports, without changing anything, whether this computer and each
-    configuration are ready. It can redact its report for sharing.
+    configuration are ready. It can redact its report for sharing;
+  - `fix` runs that check and offers to put right what this tool can do itself: install
+    rsync and the OpenSSH client inside a Linux distribution (with `apt-get`, as root),
+    install WSL with Ubuntu, or stop a distribution that does not answer. It asks before
+    it changes anything. `ssh` makes the same offer when it finds the tools missing.
 - `pinned-sync push`, the copy itself, one way, with rsync from inside WSL:
   - it runs the pinned-files check first, and copies nothing if a file fails it;
   - it reads every file on Windows and makes a list of them with the SHA-256 of each,

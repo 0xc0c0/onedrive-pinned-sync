@@ -39,6 +39,18 @@ $script:ConfigurationCheck = @('source-folder', 'pinned-files', 'wsl-source', 'r
 # What the push needs inside the Linux distribution.
 $script:WslTool = @('rsync', 'ssh', 'ssh-keygen', 'ssh-keyscan')
 
+# The package that holds each tool, in Debian, Ubuntu and their relatives.
+$script:WslPackage = @{
+    'rsync'       = 'rsync'
+    'ssh'         = 'openssh-client'
+    'ssh-keygen'  = 'openssh-client'
+    'ssh-keyscan' = 'openssh-client'
+    'openvpn'     = 'openvpn'
+}
+
+# Set while packages are being installed, for the lines that say it is still at it.
+$script:RepairClock = $null
+
 # Distributions that other products register for their own use. They are not offered.
 $script:InternalDistributionPattern = '^(docker-desktop(-data)?|rancher-desktop(-data)?|podman-.*)$'
 

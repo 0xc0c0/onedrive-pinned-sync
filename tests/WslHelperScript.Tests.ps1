@@ -6,6 +6,9 @@ BeforeDiscovery {
     . (Join-Path -Path $PSScriptRoot -ChildPath 'LabHelpers.ps1')
     $script:LabProblem = Get-LabProblem
     $script:ServerProblem = Get-LabProblem -WithServer
+    # One test is about an account that is not root.
+    $script:IsRoot = $false
+    if ($script:LabProblem -eq '') { $script:IsRoot = ([string](& id -u) -eq '0') }
 
     # The shells a Linux distribution may have as /bin/sh.
     $script:Shells = @(
@@ -102,6 +105,10 @@ Describe 'The helper script that runs inside WSL' -Skip:($script:LabProblem -ne 
             @{ Case = 'a way of sending it does not know'; Verb = 'send'; Argument = @('team', 'linux-host.example.org', '22', 'you', '/tmp', '/tmp', 'files', '') }
             @{ Case = 'a way of checking it does not know'; Verb = 'audit'; Argument = @('team', 'linux-host.example.org', '22', 'you', '/tmp', '/tmp', 'thorough') }
             @{ Case = 'a push request with a value too many'; Verb = 'extras'; Argument = @('team', 'linux-host.example.org', '22', 'you', '/tmp', '/tmp', 'more') }
+            @{ Case = 'a package that is not one of its own'; Verb = 'install'; Argument = @('rsync', 'curl') }
+            @{ Case = 'a package name with shell text in it'; Verb = 'install'; Argument = @('rsync;id') }
+            @{ Case = 'a package name that looks like an option'; Verb = 'install'; Argument = @('--allow-unauthenticated') }
+            @{ Case = 'an installation of nothing'; Verb = 'install'; Argument = @() }
         ) {
             $run = Invoke-LabHelper -Verb $Verb -Argument $Argument
             $run.ExitCode | Should -Be 64
@@ -133,6 +140,20 @@ Describe 'The helper script that runs inside WSL' -Skip:($script:LabProblem -ne 
             $run.Values['tool'] | Should -Contain 'ssh'
             $run.Values['tool'] | Should -Contain 'ssh-keygen'
             Get-LabValue $run 'probe' | Should -Be 'complete'
+        }
+
+        It 'says that it can install with apt-get, where there is one' {
+            $expected = ''
+            if (Get-Command -Name 'apt-get' -CommandType Application -ErrorAction SilentlyContinue) { $expected = 'apt-get' }
+            Get-LabValue (Invoke-LabHelper -Verb 'probe') 'manager' | Should -Be $expected
+        }
+
+        It 'installs nothing for an account that is not root' -Skip:($script:IsRoot) {
+            $run = Invoke-LabHelper -Verb 'install' -Argument @('rsync')
+            $run.ExitCode | Should -Be 1
+            Get-LabValue $run 'error' | Should -Be 'Packages can only be installed as root inside the Linux distribution.'
+            # apt-get was not started: it would have left notes.
+            $run.Values.ContainsKey('note') | Should -BeFalse
         }
 
         It 'leaves out the ones that are not' {

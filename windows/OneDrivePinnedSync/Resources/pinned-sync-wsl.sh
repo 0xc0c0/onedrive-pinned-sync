@@ -10,7 +10,8 @@
 # The script keeps one folder per configuration under ~/.config/onedrive-pinned-sync,
 # holding that configuration's SSH key and the accepted identity of its Linux host. It
 # never asks a question and never reads the terminal. On this computer it writes nowhere
-# else, and the requests that only look (probe, inspect) write nothing at all.
+# else, and the requests that only look (probe, inspect) write nothing at all. The one
+# exception is the request "install", which is only made after the person has agreed.
 #
 # Setup:
 #
@@ -21,6 +22,7 @@
 #   login   NAME HOST PORT USER            test the sign-in and what the key may do
 #   inspect NAME HOST PORT USER WINPATH    report everything the status check needs
 #   remove  NAME                           delete the configuration's folder
+#   install PACKAGE...                     as root: install packages this tool needs, with apt-get
 #
 # The push. Each of these runs rsync against the destination folder on the Linux host. The
 # Windows side decides what is copied and what is deleted, and hands that over as files in
@@ -163,6 +165,10 @@ do_probe() {
             say tool "$tool"
         fi
     done
+    # Where this is there, the Windows side can offer to install what is missing.
+    if command -v apt-get >/dev/null 2>&1; then
+        say manager apt-get
+    fi
     say probe complete
 }
 
@@ -394,6 +400,48 @@ do_remove() {
     else
         say removed absent
     fi
+}
+
+# ---- Putting right what is missing ------------------------------------------------------
+
+# Runs apt-get and passes on what it says as notes, so that the Windows side can show that
+# something is happening. The last line is apt-get's exit code, under the name given as
+# the first value.
+run_apt() {
+    result=$1
+    shift
+    {
+        apt-get -o DPkg::Lock::Timeout=120 "$@" 2>&1
+        printf '@@%s=%s\n' "$result" "$?"
+    } | while IFS= read -r line; do
+        case "$line" in
+            "@@$result="*) printf '%s\n' "$line" ;;
+            '') ;;
+            *) say note "$line" ;;
+        esac
+    done
+}
+
+# Installs packages this tool needs inside the Linux distribution, and no others. It has
+# to be run as root: from Windows, "wsl.exe --user root" is root without a password. Only
+# apt-get is used, because that is the one package manager this has been tried with.
+do_install() {
+    for package in "$@"; do
+        case "$package" in
+            rsync | openssh-client | openvpn) ;;
+            *) fail "This is not a package this tool installs: $package" 64 ;;
+        esac
+    done
+    [ "$(id -u)" = 0 ] || fail 'Packages can only be installed as root inside the Linux distribution.'
+    command -v apt-get >/dev/null 2>&1 ||
+        fail 'This Linux distribution has no apt-get. Install the packages with its own package manager.'
+
+    DEBIAN_FRONTEND=noninteractive
+    export DEBIAN_FRONTEND
+    # The lists of packages first: a distribution that was only just set up has none. If
+    # one of its sources is out of reach, installing is tried all the same.
+    run_apt refreshed update
+    run_apt installed install -y --no-install-recommends "$@"
 }
 
 # ---- The push --------------------------------------------------------------------------
@@ -629,6 +677,10 @@ main() {
             need_home
             use_name "$1"
             do_remove
+            ;;
+        install)
+            [ $# -ge 1 ] || fail 'install needs the names of the packages.' 64
+            do_install "$@"
             ;;
         compare | mark | finish)
             [ $# -eq 5 ] || fail "$verb needs a configuration name, a host, a port, an account and a working folder." 64

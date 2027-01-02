@@ -18,6 +18,7 @@
         'Invoke-PinnedSyncCommand'
         'Invoke-PinnedSyncPush'
         'Remove-PinnedSyncConfiguration'
+        'Repair-PinnedSyncPrerequisite'
         'Test-OneDrivePinned'
     )
     CmdletsToExport   = @()
