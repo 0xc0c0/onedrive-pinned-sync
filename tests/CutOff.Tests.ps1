@@ -223,25 +223,39 @@ Describe 'A push that is cut off' -Skip:($script:LabProblem -ne '') {
         $script:Launcher = Join-Path -Path $script:Lab -ChildPath 'launch.sh'
         [System.IO.File]::WriteAllText($script:Launcher, "echo `$`$ > `"`$1`"`nshift`nexec `"`$@`"`n")
 
-        # An "ssh" that is slow in one direction: what rsync sends goes through in small
-        # pieces, about 400 KB a second, and then to the real ssh.
+        # An "ssh" that is slow in one direction: it starts the real ssh and hands it
+        # what rsync sends in small pieces, about 400 KB a second. It ends when the real
+        # one does, whether or not rsync has closed its end by then.
         $script:SlowTools = Join-Path -Path $script:Lab -ChildPath 'slow-bin'
         New-Item -Path $script:SlowTools -ItemType Directory -Force | Out-Null
         $throttle = Join-Path -Path $script:SlowTools -ChildPath 'throttle.py'
         [System.IO.File]::WriteAllText($throttle, @'
-import os, time
-while True:
+import os, select, subprocess, sys, time
+child = subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE)
+out = child.stdin.fileno()
+while child.poll() is None:
+    ready, _, _ = select.select([0], [], [], 0.2)
+    if not ready:
+        continue
     data = os.read(0, 4096)
     if not data:
         break
-    view = memoryview(data)
-    while view:
-        view = view[os.write(1, view):]
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(out, view):]
+    except BrokenPipeError:
+        break
     time.sleep(0.01)
+try:
+    child.stdin.close()
+except BrokenPipeError:
+    pass
+sys.exit(child.wait())
 '@)
         $real = (Get-Command -Name 'ssh' -CommandType Application | Select-Object -First 1).Source
         $slow = Join-Path -Path $script:SlowTools -ChildPath 'ssh'
-        [System.IO.File]::WriteAllText($slow, "#!/bin/sh`npython3 `"$throttle`" | exec `"$real`" `"`$@`"`n")
+        [System.IO.File]::WriteAllText($slow, "#!/bin/sh`nexec python3 `"$throttle`" `"$real`" `"`$@`"`n")
         (Invoke-Lab -FilePath 'chmod' -ArgumentList @('+x', $slow)).ExitCode | Should -Be 0
 
         $script:Defaults = InModuleScope OneDrivePinnedSync {
@@ -424,6 +438,24 @@ while True:
         $outcome = Invoke-LabPush -Name 'down'
         $outcome.Pushed | Should -BeTrue -Because (Get-ShownText)
         Assert-CopyIsVerified -Name 'down' -Source $source
+    }
+
+    It 'completes a push over the slow connection these tests use, so that they test what they mean to' {
+        Use-PushComputer
+        $source = New-PushSetup -Name 'slowly'
+        $quick = $script:WslEnvironment['PATH']
+        $script:WslEnvironment['PATH'] = $script:SlowTools + ':' + $quick
+        try {
+            $started = Get-Date
+            $outcome = Invoke-LabPush -Name 'slowly'
+            $outcome.Pushed | Should -BeTrue -Because (Get-ShownText)
+            # 3 MB at about 400 KB a second.
+            ((Get-Date) - $started).TotalSeconds | Should -BeGreaterThan 5
+        }
+        finally {
+            $script:WslEnvironment['PATH'] = $quick
+        }
+        Assert-CopyIsVerified -Name 'slowly' -Source $source
     }
 
     It 'sends the files that are new to the copy on their own, first, and only those may be left as a part' {
