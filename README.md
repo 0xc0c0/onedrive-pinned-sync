@@ -123,6 +123,7 @@ is also how you repair a setup after a host was reinstalled.
 | `pinned-sync check [name]`  | Report whether this computer and the configurations are ready             |
 | `pinned-sync fix [name]`    | Offer to put right what the check found and this tool can do itself       |
 | `pinned-sync push [name]`   | Copy the source folder to the Linux host, and check the result            |
+| `pinned-sync schedule`      | Have Windows push every configuration on a schedule, or stop that         |
 | `pinned-sync remove [name]` | Remove a configuration and, if you agree, its key                         |
 | `pinned-sync help`          | Show the commands                                                         |
 
@@ -283,6 +284,47 @@ Good to know:
   that time, as with `-Thorough`, and says so.
 - Only one push of a configuration runs at a time; a second one says so and does nothing.
 
+## Pushing on a schedule
+
+```
+.\pinned-sync.cmd schedule
+```
+
+asks how often (every 15 minutes, every hour, every 4 hours, once a day) and whether to
+show a window, makes one task in the Windows Task Scheduler, and offers to run it once:
+that run is the proof that it works on your computer. Without questions:
+
+```
+.\pinned-sync.cmd schedule -Every 1h
+.\pinned-sync.cmd schedule -Every 15m -ShowWindow
+.\pinned-sync.cmd schedule -Off
+```
+
+What the task does, and how:
+
+- **It pushes every configuration, one after the other**, each with the same checks as a
+  push you start yourself. A push that is refused, say because OneDrive has not finished
+  downloading, is tried again at the next turn.
+- **It runs as you, while you are signed in to Windows.** So it needs no password and no
+  administrator, and it is not running when nobody is signed in. It runs on battery too.
+  A run that was missed while the computer was asleep is made up for once, and a run that
+  is still going when the next one is due is left to finish.
+- **Nothing appears on the screen**, unless you ask for a window. The task starts the
+  PowerShell that is part of Windows through `conhost.exe --headless`, which gives it a
+  console that is not shown. With `-ShowWindow` it starts PowerShell directly, and a
+  console window is there while the push runs.
+- **What a run says goes to a log**, `scheduled.log` in the state folder (below), with the
+  time in front of every line. `pinned-sync check` says how the last run went, and
+  `pinned-sync schedule` shows it too.
+- **It runs the copy of the tool it was made from.** If you move that folder, run
+  `pinned-sync schedule` again; `check` tells you when the task points at a copy that is
+  gone.
+
+The task is called `onedrive-pinned-sync` and is an ordinary task: you can look at it,
+run it and turn it off in the Task Scheduler of Windows. On the Linux host,
+`pinned-sync-verify --max-age` is the other half: it fails when the last push is older
+than you allow, whatever the reason.
+
 ## Checking the copy on the Linux host
 
 Every complete push leaves two files in the folder `.pinned-sync` at the top of the copy:
@@ -424,6 +466,7 @@ on this device**, and wait for OneDrive to finish downloading.
 |-----------------------|-------------------------------------------------------------------------------|
 | Windows               | `%APPDATA%\onedrive-pinned-sync\config.json`: the configurations. No secrets. |
 | Windows               | `%LOCALAPPDATA%\onedrive-pinned-sync\state\<name>\`: what this computer remembers about its pushes (the last list, with sizes and times), and the working files of the push that is running. No secrets. Without it a push still works; it then deletes nothing. |
+| Windows, if you schedule pushes | One task in the Task Scheduler, `onedrive-pinned-sync`, and in `%LOCALAPPDATA%\onedrive-pinned-sync\state\` the log of the scheduled runs (`scheduled.log`, started afresh at about 1 MB) and the record of the last one (`scheduled-last.txt`) |
 | The WSL distribution  | `~/.config/onedrive-pinned-sync/<name>/`: the configuration's SSH key, the identity of its Linux host that you accepted, a one-line file used to test the sign-in, and an empty folder the push uses when it deletes |
 | The Linux host, by you | What you paste there during setup: the destination folder, two small files in it (`.pinned-sync/target`, which names the configuration, and `.pinned-sync/host`, which says which form of the commands was run), one line in `~/.ssh/authorized_keys`, and the script that line names, `~/.local/share/onedrive-pinned-sync/receive` |
 | The Linux host, by a push | The files of the copy and, in `.pinned-sync/`, the list (`manifest`), the record of the push (`status`) and a folder for files that are arriving (`tmp`) |
@@ -558,7 +601,8 @@ $result.Pushed    # $true when the copy is complete and was checked
   the notification area shows that.
 - It does not copy empty folders, links, or anything about a file except its content and
   the time of its last change.
-- It does not run by itself yet. Each push is a command you run, or a task you schedule.
+- It does not push when nobody is signed in to Windows: the scheduled task runs as you,
+  in your session.
 - It installs nothing without asking, and inside WSL only with `apt-get`.
 
 ## Roadmap
@@ -573,7 +617,8 @@ $result.Pushed    # $true when the copy is complete and was checked
       says when the last push completed (with example units for a timer)
 - [x] `pinned-sync fix`: installing what is missing (WSL, rsync and the OpenSSH client
       inside it), after asking
-- [ ] A scheduled task on Windows
+- [x] `pinned-sync schedule`: a task in the Windows Task Scheduler that pushes every
+      configuration
 - [ ] A guarded two-way mode, designed on paper first
 
 ## Development

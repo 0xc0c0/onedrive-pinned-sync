@@ -433,6 +433,95 @@ function Invoke-ConsoleProgram {
     }
 }
 
+function Get-CurrentUserSid {
+    # The security identifier of the Windows account this runs as.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    return [string][System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+}
+
+function Get-TaskSchedulerFolder {
+    # The top folder of the Windows Task Scheduler, where this tool keeps its one task.
+    [CmdletBinding()]
+    param()
+
+    $service = New-Object -ComObject 'Schedule.Service'
+    $service.Connect()
+    return $service.GetFolder('\')
+}
+
+function Get-TaskSchedulerTask {
+    # A task of the Windows Task Scheduler as it is registered, or $null when there is
+    # none of that name (or no Task Scheduler to ask).
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory = $true)] [string] $Name
+    )
+
+    try {
+        $task = (Get-TaskSchedulerFolder).GetTask($Name)
+        return [pscustomobject]@{
+            Xml            = [string]$task.Xml
+            Enabled        = [bool]$task.Enabled
+            # 1 turned off, 2 waiting its turn, 3 ready, 4 running
+            State          = [int]$task.State
+            LastRunTime    = [System.DateTime]$task.LastRunTime
+            LastTaskResult = [long]$task.LastTaskResult
+            NextRunTime    = [System.DateTime]$task.NextRunTime
+        }
+    }
+    catch {
+        Write-Verbose "There is no task '$Name' to read: $($_.Exception.Message)"
+        return $null
+    }
+}
+
+function Register-TaskSchedulerTask {
+    # Makes the task, or replaces the one of that name. 6 is "create or update"; 3 is
+    # "runs as the person who is signed in", which needs no password.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Only called after the person has asked for a schedule.')]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string] $Name,
+        [Parameter(Mandatory = $true)] [string] $Xml
+    )
+
+    [void](Get-TaskSchedulerFolder).RegisterTask($Name, $Xml, 6, $null, $null, 3, $null)
+}
+
+function Unregister-TaskSchedulerTask {
+    # Removes the task. Returns $false where there was none to remove.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Only called after the person has asked for the schedule to be removed.')]
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory = $true)] [string] $Name
+    )
+
+    try {
+        (Get-TaskSchedulerFolder).DeleteTask($Name, 0)
+        return $true
+    }
+    catch {
+        Write-Verbose "The task '$Name' could not be removed: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+function Start-TaskSchedulerTask {
+    # Has the Task Scheduler run the task now.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Only called after the person has agreed to a run.')]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string] $Name
+    )
+
+    [void](Get-TaskSchedulerFolder).GetTask($Name).Run($null)
+}
+
 function Set-ClipboardText {
     # Puts text on the Windows clipboard. Returns $false where there is no clipboard.
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Only called after the person has agreed to it.')]

@@ -137,8 +137,9 @@ it runs only with `PINNED_SYNC_WSL_INSTALL_TESTS=1` as well, which CI sets.
 
 - The Windows side must run on Windows PowerShell 5.1, the version included with
   Windows. Keep script files plain ASCII.
-- Anything that touches the registry, processes, the clipboard or `wsl.exe` goes through
-  a small function in `windows/OneDrivePinnedSync/Private/HostProbe.ps1`, and anything
+- Anything that touches the registry, processes, the clipboard, the Task Scheduler or
+  `wsl.exe` goes through a small function in
+  `windows/OneDrivePinnedSync/Private/HostProbe.ps1`, and anything
   that talks to a person goes through `Private/Console.ps1`, so the logic above them can
   be tested on any computer.
 - The helper script must run in any POSIX `sh` (dash, bash, busybox): no bash-only

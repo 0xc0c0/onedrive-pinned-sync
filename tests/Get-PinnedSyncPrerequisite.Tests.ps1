@@ -18,7 +18,7 @@ BeforeAll {
         return @($Result | Where-Object { $_.Id -eq $Id -and ($Configuration -eq '' -or $_.Configuration -eq $Configuration) })[0]
     }
 
-    $script:SystemIds = @('os', 'powershell', 'script-policy', 'onedrive-client', 'synced-locations', 'wsl', 'wsl-tools', 'config')
+    $script:SystemIds = @('os', 'powershell', 'script-policy', 'onedrive-client', 'synced-locations', 'wsl', 'wsl-tools', 'config', 'schedule')
     $script:ConfigurationIds = @('source-folder', 'pinned-files', 'wsl-source', 'remote-host', 'ssh-setup', 'ssh-login')
 }
 
@@ -73,14 +73,14 @@ Describe 'Get-PinnedSyncPrerequisite' {
             $result = @(Get-PinnedSyncPrerequisite -ConfigPath $script:ConfigPath)
             $notOk = @($result | Where-Object { $_.Status -ne 'OK' } | ForEach-Object { "$($_.Id)=$($_.Status)" })
             $notOk | Should -BeNullOrEmpty
-            $result.Count | Should -Be 14
+            $result.Count | Should -Be 15
         }
 
         It 'reports the checks of the computer first, then those of the configuration, always in the same order' {
             $result = @(Get-PinnedSyncPrerequisite -ConfigPath $script:ConfigPath)
             @($result | ForEach-Object { $_.Id }) | Should -Be ($script:SystemIds + $script:ConfigurationIds)
-            @($result | Select-Object -First 8 | ForEach-Object { $_.Configuration } | Select-Object -Unique) | Should -Be @('')
-            @($result | Select-Object -Skip 8 | ForEach-Object { $_.Configuration } | Select-Object -Unique) | Should -Be @('team')
+            @($result | Select-Object -First 9 | ForEach-Object { $_.Configuration } | Select-Object -Unique) | Should -Be @('')
+            @($result | Select-Object -Skip 9 | ForEach-Object { $_.Configuration } | Select-Object -Unique) | Should -Be @('team')
         }
 
         It 'asks the Linux distribution twice in all: once for its tools, once for the configuration' {
@@ -444,8 +444,8 @@ Describe 'Get-PinnedSyncPrerequisite' {
 
         It 'checks each one, in the order they were added' {
             $result = @(Get-PinnedSyncPrerequisite -ConfigPath $script:ConfigPath)
-            $result.Count | Should -Be (8 + 3 * 6)
-            @($result | Select-Object -Skip 8 | ForEach-Object { $_.Configuration } | Select-Object -Unique) | Should -Be @('team', 'notes', 'later')
+            $result.Count | Should -Be (9 + 3 * 6)
+            @($result | Select-Object -Skip 9 | ForEach-Object { $_.Configuration } | Select-Object -Unique) | Should -Be @('team', 'notes', 'later')
             (Get-Check $result 'ssh-login' 'notes').Status | Should -Be 'OK'
             (Get-Check $result 'ssh-setup' 'later').Status | Should -Be 'ActionNeeded'
         }
@@ -458,8 +458,8 @@ Describe 'Get-PinnedSyncPrerequisite' {
 
         It 'checks only the named configuration when a name is given' {
             $result = @(Get-PinnedSyncPrerequisite -ConfigPath $script:ConfigPath -Name 'NOTES')
-            $result.Count | Should -Be 14
-            @($result | Select-Object -Skip 8 | ForEach-Object { $_.Configuration } | Select-Object -Unique) | Should -Be @('notes')
+            $result.Count | Should -Be 15
+            @($result | Select-Object -Skip 9 | ForEach-Object { $_.Configuration } | Select-Object -Unique) | Should -Be @('notes')
         }
 
         It 'fails for a name that does not exist' {

@@ -33,6 +33,9 @@
 # inside the distribution ends with it. For that one test the stand-in Linux host is made
 # slow, by a stand-in for rrsync in the same folder under /tmp.
 #
+# Another test has Windows run a push on a schedule: it makes a task in the Windows Task
+# Scheduler, under a name no other task has, asks Windows to run it, and removes it again.
+#
 # One test changes what the distribution has installed: it has this tool install OpenVPN
 # there, with apt-get, as root. It runs only where PINNED_SYNC_WSL_INSTALL_TESTS is 1 as
 # well, as in CI.
@@ -894,5 +897,95 @@ Describe 'A push from Windows, through WSL, to an SSH server inside the distribu
         $state.Complete | Should -BeTrue -Because $state.Said
         $state.Files | Should -BeExactly @(Get-ExpectedCopy)
         $state.Verified | Should -Be '0' -Because $state.Report
+    }
+
+    It 'pushes on a schedule: Windows runs the task, with no window, and it leaves its record and its log' {
+        if ($script:Unusable) { Set-ItResult -Skipped -Because $script:Unusable; return }
+        Use-ScriptedConsole
+        Use-PinnedSource
+        if (-not $script:PinKept) {
+            Set-ItResult -Skipped -Because 'the scheduled task starts the tool as a process of its own, which reads the attributes as they are'
+            return
+        }
+
+        $taskName = InModuleScope OneDrivePinnedSync -Parameters @{ ConfigPath = $script:PushConfig } { Get-ScheduledTaskName -ConfigPath $ConfigPath }
+        # A name of its own: not the task a person may really have on this computer.
+        $taskName | Should -Match '^onedrive-pinned-sync [0-9a-f]{8}$'
+        $stateRoot = Join-Path -Path $script:PushRoot -ChildPath 'state'
+        $recordPath = Join-Path -Path $stateRoot -ChildPath 'scheduled-last.txt'
+        $logPath = Join-Path -Path $stateRoot -ChildPath 'scheduled.log'
+
+        function Read-RunRecord {
+            $values = InModuleScope OneDrivePinnedSync -Parameters @{ Path = $recordPath } { Read-ScheduledRunRecord -Path $Path }
+            if ($null -eq $values) { return @{} }
+            return $values
+        }
+
+        function Wait-ForRun {
+            # Until a run that started after the given moment says that it is done.
+            param([string] $Since, [int] $Seconds)
+            for ($waited = 0; $waited -lt $Seconds; $waited++) {
+                $record = Read-RunRecord
+                $begun = ([string]$record['started'] -ne '' -and [string]::CompareOrdinal([string]$record['started'], $Since) -ge 0)
+                if ($begun -and [string]$record['state'] -eq 'done') { return 'done' }
+                if ($begun -and $waited -ge $Seconds - 1) { return 'running' }
+                Start-Sleep -Seconds 1
+            }
+            return 'nothing'
+        }
+
+        try {
+            Invoke-PinnedSyncCommand -Command 'schedule' -Every '1h' -ConfigPath $script:PushConfig | Should -Be 0 -Because (Get-ShownText)
+            $schedule = Get-PinnedSyncSchedule -ConfigPath $script:PushConfig
+            $schedule.Scheduled | Should -BeTrue
+            $schedule.EveryMinutes | Should -Be 60
+            $schedule.ShowWindow | Should -BeFalse
+            $schedule.RunsThisCopy | Should -BeTrue
+
+            # Something for the run to push.
+            Set-SourceFile -RelativePath 'General\scheduled.txt' -Bytes (Get-TextBytes -Text 'pushed by the scheduled run')
+            Use-PinnedSource
+
+            $since = InModuleScope OneDrivePinnedSync { Get-UtcStamp }
+            InModuleScope OneDrivePinnedSync -Parameters @{ Name = $taskName } { Start-TaskSchedulerTask -Name $Name }
+            $how = 'by the Task Scheduler of Windows'
+            $result = Wait-ForRun -Since $since -Seconds 120
+            if ($result -eq 'nothing') {
+                # Windows runs such a task only for somebody who is signed in at the
+                # screen, which a build machine may not count as. Then what the task
+                # holds is run as it holds it, so that the command itself is still tried.
+                $task = InModuleScope OneDrivePinnedSync -Parameters @{ Name = $taskName } { Get-TaskSchedulerTask -Name $Name }
+                $held = InModuleScope OneDrivePinnedSync -Parameters @{ Xml = [string]$task.Xml } { ConvertFrom-ScheduledTaskXml -Xml $Xml }
+                $how = "directly, as the task holds it (the Task Scheduler did not run it here: state $($task.State), last result $($task.LastTaskResult))"
+                $since = InModuleScope OneDrivePinnedSync { Get-UtcStamp }
+                $direct = Start-Process -FilePath $held.Command -ArgumentList $held.Arguments -PassThru -WindowStyle Hidden
+                $result = Wait-ForRun -Since $since -Seconds 180
+                if (-not $direct.HasExited) { [void]$direct.WaitForExit(30000) }
+            }
+            Write-Host "      The scheduled push was run $how."
+
+            $said = ''
+            if (Test-Path -LiteralPath $logPath) { $said = (Get-Content -LiteralPath $logPath) -join "`n" }
+            $result | Should -Be 'done' -Because "the scheduled run has to report. Its log: $said"
+            $record = Read-RunRecord
+            $record["config.$($script:PushName)"] | Should -Be 'pushed' -Because $said
+            $record['pushed'] | Should -Be '1'
+            $record['failed'] | Should -Be '0'
+            $said | Should -BeLike "*=== Scheduled push, started *Push '$($script:PushName)':*Done. The copy holds what the source holds*=== Finished *: 1 pushed, 0 not pushed ===*"
+
+            # And the copy holds the new file.
+            $state = Get-CopyState
+            $state.Files | Should -BeExactly @(Get-ExpectedCopy)
+            $state.Verified | Should -Be '0' -Because $state.Report
+
+            # The check says how it went.
+            $check = @(Get-PinnedSyncPrerequisite -ConfigPath $script:PushConfig | Where-Object { $_.Id -eq 'schedule' })[0]
+            $check.Status | Should -Be 'OK' -Because ($check.Detail -join ' | ')
+            ($check.Detail -join ' ') | Should -BeLike '*every hour, without a window*pushed 1 configuration.*'
+        }
+        finally {
+            Invoke-PinnedSyncCommand -Command 'schedule' -Off -ConfigPath $script:PushConfig | Out-Null
+        }
+        (Get-PinnedSyncSchedule -ConfigPath $script:PushConfig).Scheduled | Should -BeFalse
     }
 }

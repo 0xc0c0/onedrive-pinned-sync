@@ -13,6 +13,7 @@ function Invoke-PinnedSyncCommand {
       check [name]    report whether this computer and the configurations are ready
       fix [name]      offer to put right what the check found and this tool can do itself
       push [name]     copy the source folder to the Linux host, and check the result
+      schedule        have Windows push every configuration on a schedule, or stop that
       remove [name]   remove a configuration
       help            show the commands
 
@@ -46,6 +47,19 @@ function Invoke-PinnedSyncCommand {
     .PARAMETER AllowLargeDeletion
     With push: let it delete more than half of the copy.
 
+    .PARAMETER Scheduled
+    With push: what the scheduled task runs. Every configuration is pushed, what is said
+    goes to the log as well, and a record of the run is kept.
+
+    .PARAMETER Every
+    With schedule: how often, such as 15m, 1h, 4h or 1d. With it, nothing is asked.
+
+    .PARAMETER Off
+    With schedule: remove the schedule.
+
+    .PARAMETER ShowWindow
+    With schedule and -Every: show a console window while a scheduled push runs.
+
     .OUTPUTS
     The exit code. For check: 0 ready, 1 action needed, 2 blocked. For the other
     commands: 0 done, 1 not done.
@@ -63,7 +77,11 @@ function Invoke-PinnedSyncCommand {
         [switch] $AsJson,
         [switch] $Preview,
         [switch] $Thorough,
-        [switch] $AllowLargeDeletion
+        [switch] $AllowLargeDeletion,
+        [switch] $Scheduled,
+        [string] $Every = '',
+        [switch] $Off,
+        [switch] $ShowWindow
     )
 
     $usage = @(
@@ -76,6 +94,7 @@ function Invoke-PinnedSyncCommand {
         '  pinned-sync check [name]    Report whether this computer and the configurations are ready'
         '  pinned-sync fix [name]      Offer to put right what the check found and this tool can do itself'
         '  pinned-sync push [name]     Copy the source folder to the Linux host, and check the result'
+        '  pinned-sync schedule        Have Windows push every configuration on a schedule, or stop that'
         '  pinned-sync remove [name]   Remove a configuration'
         '  pinned-sync help            Show this text'
         ''
@@ -86,6 +105,9 @@ function Invoke-PinnedSyncCommand {
         '  -Preview              With push: say what would be copied and deleted, and change nothing'
         '  -Thorough             With push: compare every file with the source by content afterwards'
         '  -AllowLargeDeletion   With push: let it delete more than half of the copy'
+        '  -Every <how often>    With schedule: 15m, 1h, 4h, 1d or a number of minutes; nothing is asked'
+        '  -Off                  With schedule: remove the schedule'
+        '  -ShowWindow           With schedule and -Every: show a console window while a scheduled push runs'
         ''
         'Settings are changed with these commands, not by editing the settings file.'
     )
@@ -138,7 +160,20 @@ function Invoke-PinnedSyncCommand {
                 return 0
             }
 
+            'schedule' {
+                $arguments = @{ Off = $Off; ShowWindow = $ShowWindow }
+                if ($ConfigPath) { $arguments['ConfigPath'] = $ConfigPath }
+                if ($Every -ne '') { $arguments['Every'] = $Every }
+                if (Set-PinnedSyncSchedule @arguments) { return 0 }
+                return 1
+            }
+
             'push' {
+                if ($Scheduled) {
+                    # What the scheduled task runs: every configuration, with a log and a record.
+                    if ($Name -ne '' -or $Preview) { throw 'A scheduled push covers every configuration, and is never a preview.' }
+                    return (Invoke-ScheduledPush -ConfigPath $ConfigPath)
+                }
                 $file = Get-ValidConfigFile -ConfigPath $ConfigPath
                 if ($Name -ne '') {
                     $targets = @([string](Find-Configuration -File $file -Name $Name).Name)
