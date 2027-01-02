@@ -26,6 +26,16 @@ function Write-UserLine {
     )
 
     Write-Host $Text
+    # A scheduled run has no window: what it says is kept in a log (see Start-UserLineLog).
+    if ($script:UserLineLog -ne '') {
+        try {
+            $line = (Get-UtcStamp) + '  ' + $Text + "`r`n"
+            [System.IO.File]::AppendAllText($script:UserLineLog, $line, (New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false))
+        }
+        catch {
+            Write-Verbose "The log could not be written: $($_.Exception.Message)"
+        }
+    }
 }
 
 function New-CancelException {

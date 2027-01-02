@@ -10,8 +10,8 @@ function Get-PinnedSyncPrerequisite {
     Repair-PinnedSyncPrerequisite (pinned-sync fix) offers to do it.
 
     Once for the computer, it looks at the Windows and PowerShell versions, script policy,
-    the OneDrive client and what it syncs, WSL and the tools inside it, and the settings
-    file. Then, for each configuration, at the source folder, whether every file in it is
+    the OneDrive client and what it syncs, WSL and the tools inside it, the settings
+    file, and whether pushes run on a schedule. Then, for each configuration, at the source folder, whether every file in it is
     kept on this device, whether WSL can see it, whether the Linux host answers, the SSH
     key and host identity inside WSL, and whether the sign-in works and is limited to the
     destination folder.
@@ -266,6 +266,42 @@ function Get-PinnedSyncPrerequisite {
         $names = @($configurations | ForEach-Object { [string]$_.Name })
         $results.Add((New-PrereqResult -Id 'config' -Status 'OK' `
                     -Detail "$($names.Count) configuration(s) to check: $($names -join ', ')." -Sensitive $names))
+    }
+
+    # --- Pushing on a schedule ----------------------------------------------------------
+    $schedule = Get-PinnedSyncSchedule -ConfigPath $ConfigPath
+    if (-not $schedule.Scheduled) {
+        $results.Add((New-PrereqResult -Id 'schedule' -Status 'OK' `
+                    -Detail 'Not scheduled: pushes happen when you run them. To have Windows run them:  pinned-sync schedule'))
+    }
+    else {
+        $how = 'without a window'
+        if ($schedule.ShowWindow) { $how = 'in a console window' }
+        $detail = @("Windows pushes every configuration $($schedule.Description), $how, while you are signed in.") +
+            @(Format-ScheduledRunRecord -Record $schedule.LastRun)
+        $status = 'OK'
+        $fix = ''
+        $last = $schedule.LastRun
+        if ($null -ne $last -and [string]$last['state'] -eq 'done' -and ([string]$last['failed'] -notin @('', '0') -or [string]$last['error'] -ne '')) {
+            $status = 'Warning'
+            $detail += "What that run said is in: $($schedule.Log)"
+        }
+        if (-not $schedule.Enabled) {
+            $status = 'ActionNeeded'
+            $detail += 'The task is turned off in the Task Scheduler of Windows, so nothing is pushed.'
+            $fix = 'Run:  pinned-sync schedule'
+        }
+        elseif (-not (Test-Path -LiteralPath $schedule.Script -PathType Leaf)) {
+            $status = 'ActionNeeded'
+            $detail += "The task runs a copy of this tool that is no longer there: $($schedule.Script)"
+            $fix = 'Run, from the copy you use now:  pinned-sync schedule'
+        }
+        elseif (-not $schedule.RunsThisCopy) {
+            if ($status -eq 'OK') { $status = 'Warning' }
+            $detail += "The task runs another copy of this tool: $($schedule.Script)"
+            $fix = 'If it should run this one:  pinned-sync schedule'
+        }
+        $results.Add((New-PrereqResult -Id 'schedule' -Status $status -Detail $detail -Fix $fix -Sensitive @($schedule.Script, $schedule.Log)))
     }
 
     # --- Each configuration -------------------------------------------------------------

@@ -26,6 +26,7 @@ $script:PrereqCatalog = [ordered]@{
     'wsl'              = 'WSL and a Linux distribution'
     'wsl-tools'        = 'rsync and SSH inside WSL'
     'config'           = 'Configurations'
+    'schedule'         = 'Pushing on a schedule'
     'source-folder'    = 'Source folder'
     'pinned-files'     = 'Files kept on this device'
     'wsl-source'       = 'Source folder visible from WSL'
@@ -33,7 +34,7 @@ $script:PrereqCatalog = [ordered]@{
     'ssh-setup'        = 'SSH key and host identity inside WSL'
     'ssh-login'        = 'Sign-in to the Linux host'
 }
-$script:SystemCheck = @('os', 'powershell', 'script-policy', 'onedrive-client', 'synced-locations', 'wsl', 'wsl-tools', 'config')
+$script:SystemCheck = @('os', 'powershell', 'script-policy', 'onedrive-client', 'synced-locations', 'wsl', 'wsl-tools', 'config', 'schedule')
 $script:ConfigurationCheck = @('source-folder', 'pinned-files', 'wsl-source', 'remote-host', 'ssh-setup', 'ssh-login')
 
 # What the push needs inside the Linux distribution.
@@ -50,6 +51,9 @@ $script:WslPackage = @{
 
 # Set while packages are being installed, for the lines that say it is still at it.
 $script:RepairClock = $null
+
+# Set during a scheduled run: the file that every line for the person is also written to.
+$script:UserLineLog = ''
 
 # Distributions that other products register for their own use. They are not offered.
 $script:InternalDistributionPattern = '^(docker-desktop(-data)?|rancher-desktop(-data)?|podman-.*)$'

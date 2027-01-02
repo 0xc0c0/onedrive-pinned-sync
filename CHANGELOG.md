@@ -43,6 +43,12 @@ Nothing has been released yet. So far:
     renewed with `pinned-sync ssh <name>`;
   - `-Preview` says what a push would do without changing anything, and `-Thorough`
     compares every file by content.
+- `pinned-sync schedule`, which has Windows push every configuration on a schedule: one
+  task in the Task Scheduler, running as the person while they are signed in, with no
+  window unless asked for one. It asks how often, or takes `-Every 1h`, and `-Off`
+  removes it. A scheduled run writes what it says to a log and leaves a record, which
+  `check` reports. After making the task it offers to run it once, as the proof that it
+  works on that computer.
 - `linux/pinned-sync-verify`, for the Linux host: checks a copy against the list that came
   with it (missing, changed and extra files), notices a push that did not complete, and
   can fail a copy that is older than a given number of hours. Python 3, no dependencies,

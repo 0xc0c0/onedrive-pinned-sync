@@ -45,6 +45,9 @@ function Remove-PinnedSyncConfiguration {
     # With it goes what this computer remembered about its pushes.
     Remove-PushState -StateRoot (Get-PinnedSyncStateRoot -ConfigPath $file.Path) -Name ([string]$configuration.Name)
     Write-UserLine "Removed '$($configuration.Name)'."
+    if ($remaining.Count -eq 0 -and (Get-PinnedSyncSchedule -ConfigPath $file.Path).Scheduled) {
+        Write-UserLine 'Pushes are still scheduled, and there is no configuration left to push. To remove the schedule:  pinned-sync schedule -Off'
+    }
 
     # The key inside WSL is of no use without the configuration, but deleting it is asked about.
     $distribution = [string]$configuration.WslDistribution

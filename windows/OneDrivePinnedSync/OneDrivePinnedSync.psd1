@@ -14,11 +14,13 @@
         'Get-OneDriveSyncedLibrary'
         'Get-PinnedSyncConfiguration'
         'Get-PinnedSyncPrerequisite'
+        'Get-PinnedSyncSchedule'
         'Initialize-PinnedSyncSsh'
         'Invoke-PinnedSyncCommand'
         'Invoke-PinnedSyncPush'
         'Remove-PinnedSyncConfiguration'
         'Repair-PinnedSyncPrerequisite'
+        'Set-PinnedSyncSchedule'
         'Test-OneDrivePinned'
     )
     CmdletsToExport   = @()
