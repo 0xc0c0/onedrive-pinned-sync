@@ -531,6 +531,14 @@ need_root() {
     [ "$(id -u)" = 0 ] || fail 'The VPN tunnel is handled as root inside the Linux distribution.'
 }
 
+# What the VPN requests keep is in the home folder of the account they run as, which is
+# root: always in .config there, whatever settings folder the environment may name. (The
+# environment can be that of the account that asked.)
+need_vpn_home() {
+    need_home
+    STATE_ROOT="$HOME/.config/onedrive-pinned-sync"
+}
+
 # Whether a process is there and running (not one that has ended and is waiting to be
 # collected).
 alive() {
@@ -984,19 +992,19 @@ main() {
             ;;
         vpn-probe | vpn-remove)
             [ $# -eq 1 ] || fail "$verb needs a configuration name." 64
-            need_home
+            need_vpn_home
             use_name "$1"
             if [ "$verb" = vpn-probe ]; then do_vpn_probe; else do_vpn_remove; fi
             ;;
         vpn-store)
             [ $# -eq 4 ] || fail 'vpn-store needs a configuration name, a profile, a sign-in and a key password.' 64
-            need_home
+            need_vpn_home
             use_name "$1"
             do_vpn_store "$2" "$3" "$4"
             ;;
         vpn-hold)
             [ $# -eq 3 ] || fail 'vpn-hold needs a configuration name, an address and a number of seconds.' 64
-            need_home
+            need_vpn_home
             use_name "$1"
             use_address "$2"
             case "$3" in
