@@ -49,6 +49,12 @@ Nothing has been released yet. So far:
   removes it. A scheduled run writes what it says to a log and leaves a record, which
   `check` reports. After making the task it offers to run it once, as the proof that it
   works on that computer.
+- `pinned-sync vpn`, an optional add-on for a Linux host that is only reachable through a
+  VPN: a push that cannot reach the host starts an OpenVPN tunnel inside WSL, goes
+  through it, and closes it again, whatever the VPN client on Windows is doing. The
+  tunnel carries nothing but the push, runs no program a profile names, and comes down
+  when the tool goes away. The profile and its passwords are stored inside the Linux
+  distribution for root only. `check` tries the tunnel when the host does not answer.
 - `linux/pinned-sync-verify`, for the Linux host: checks a copy against the list that came
   with it (missing, changed and extra files), notices a push that did not complete, and
   can fail a copy that is older than a given number of hours. Python 3, no dependencies,

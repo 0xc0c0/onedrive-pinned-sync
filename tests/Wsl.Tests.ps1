@@ -36,6 +36,13 @@
 # Another test has Windows run a push on a schedule: it makes a task in the Windows Task
 # Scheduler, under a name no other task has, asks Windows to run it, and removes it again.
 #
+# The third part is about the VPN add-on. It runs only where PINNED_SYNC_VPN_TESTS is 1 as
+# well, as in CI, because it is root inside the distribution and changes its network for
+# a while: tests/vpn-lab.sh sets up an OpenVPN server there, in a network of its own, and
+# the tool brings a tunnel to it up and down through wsl.exe. It installs OpenVPN in the
+# distribution if it is missing. What it makes is removed again: a folder under /tmp, and
+# root's folder ~/.config/onedrive-pinned-sync/zz-vpn-test-<random>.
+#
 # One test changes what the distribution has installed: it has this tool install OpenVPN
 # there, with apt-get, as root. It runs only where PINNED_SYNC_WSL_INSTALL_TESTS is 1 as
 # well, as in CI.
@@ -43,6 +50,7 @@
 BeforeDiscovery {
     $script:Enabled = ($env:PINNED_SYNC_WSL_TESTS -eq '1')
     $script:MayInstall = ($script:Enabled -and $env:PINNED_SYNC_WSL_INSTALL_TESTS -eq '1')
+    $script:VpnTests = ($script:Enabled -and $env:PINNED_SYNC_VPN_TESTS -eq '1')
 }
 
 BeforeAll {
@@ -987,5 +995,183 @@ Describe 'A push from Windows, through WSL, to an SSH server inside the distribu
             Invoke-PinnedSyncCommand -Command 'schedule' -Off -ConfigPath $script:PushConfig | Out-Null
         }
         (Get-PinnedSyncSchedule -ConfigPath $script:PushConfig).Scheduled | Should -BeFalse
+    }
+}
+
+Describe 'A VPN tunnel inside the distribution, to an OpenVPN server set up there' -Skip:(-not $script:VpnTests) {
+    BeforeAll {
+        $usable = @(InModuleScope OneDrivePinnedSync { Get-UsableDistribution })
+        if ($usable.Count -eq 0) {
+            throw 'PINNED_SYNC_WSL_TESTS is set, but WSL has no Linux distribution for this Windows account.'
+        }
+        $script:Distribution = [string]$usable[0].Name
+        $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
+        $script:VpnName = "zz-vpn-test-$id"
+        $script:VpnLab = "/tmp/pinned-sync-vpn-lab-$id"
+        $script:VpnUnusable = ''
+        $script:VpnAddress = ''
+        $script:VpnPort = 0
+        $script:VpnProfileText = ''
+
+        function Invoke-AsRoot {
+            # A shell script run as root inside the distribution, handed over on standard input.
+            param([Parameter(Mandatory = $true)] [string[]] $Line, [int] $TimeoutSeconds = 180)
+            $text = ": 2>/dev/null`n" + ($Line -join "`n") + "`n"
+            InModuleScope OneDrivePinnedSync -Parameters @{ Distribution = $script:Distribution; Text = $text; Limit = $TimeoutSeconds } {
+                Invoke-Wsl -ArgumentList @('--distribution', $Distribution, '--user', 'root', '--exec', 'sh', '-s') -InputText $Text -TimeoutSeconds $Limit
+            }
+        }
+
+        function Get-RootAnswer {
+            param($Run, [string] $Name)
+            foreach ($line in @($Run.Output)) {
+                if (([string]$line).StartsWith("$Name=", [System.StringComparison]::Ordinal)) { return ([string]$line).Substring($Name.Length + 1) }
+            }
+            return ''
+        }
+
+        function Test-Reached {
+            # Whether what stands in for the Linux host answers, from inside the distribution.
+            $run = Invoke-AsRoot -TimeoutSeconds 60 -Line @(
+                "python3 - <<'END_OF_PROGRAM'"
+                'import socket, sys'
+                's = socket.socket()'
+                's.settimeout(3)'
+                "sys.exit(0 if s.connect_ex(('$($script:VpnAddress)', $($script:VpnPort))) == 0 else 1)"
+                'END_OF_PROGRAM'
+                'echo "reached=$?"'
+            )
+            return ((Get-RootAnswer -Run $run -Name 'reached') -eq '0')
+        }
+
+        function Get-ClientCount {
+            $run = Invoke-AsRoot -TimeoutSeconds 60 -Line @("echo `"clients=`$(pgrep -fc -- 'openvpn --config .*/$($script:VpnName)/vpn.conf')`"")
+            return [int](Get-RootAnswer -Run $run -Name 'clients')
+        }
+
+        # OpenVPN, installed the way the tool installs it, if it is not there yet.
+        $have = Invoke-AsRoot -Line @('command -v openvpn >/dev/null 2>&1 && echo "have=yes" || echo "have=no"')
+        if ((Get-RootAnswer -Run $have -Name 'have') -ne 'yes') {
+            $installed = InModuleScope OneDrivePinnedSync -Parameters @{ Distribution = $script:Distribution } {
+                Mock -CommandName Write-UserLine -MockWith { }
+                Install-WslPackage -Distribution $Distribution -Package @('openvpn')
+            }
+            if (-not $installed.Ok) { throw "OpenVPN could not be installed inside the distribution: $($installed.Problem -join ' | ')" }
+        }
+
+        # The VPN to connect to: tests/vpn-lab.sh, run as root inside the distribution.
+        $labScript = Join-Path -Path $PSScriptRoot -ChildPath 'vpn-lab.sh'
+        $up = Invoke-AsRoot -TimeoutSeconds 240 -Line @(
+            "script=`$(wslpath -u '$labScript') || exit 1"
+            "sh `"`$script`" up '$($script:VpnLab)' root"
+        )
+        if ((Get-RootAnswer -Run $up -Name 'ready') -ne 'yes') {
+            # A distribution whose kernel cannot make a network of its own cannot hold this
+            # VPN. That is not the tool's doing; the same tests run on Linux.
+            $script:VpnUnusable = "the VPN for the tests could not be set up inside the distribution: $($up.Output -join ' | ')"
+            Write-Host "      Not tested here: $($script:VpnUnusable)"
+            return
+        }
+        $script:VpnAddress = Get-RootAnswer -Run $up -Name 'address'
+        $script:VpnPort = [int](Get-RootAnswer -Run $up -Name 'port')
+        $read = Invoke-AsRoot -Line @("cat '$($script:VpnLab)/client.ovpn'")
+        $script:VpnProfileText = ($read.Output -join "`n") + "`n"
+        $script:VpnConfiguration = [pscustomobject]@{ Name = $script:VpnName; WslDistribution = $script:Distribution; VpnAddress = $script:VpnAddress }
+    }
+
+    AfterAll {
+        if ($script:Distribution -and $script:VpnLab -like '/tmp/pinned-sync-vpn-lab-*') {
+            $labScript = Join-Path -Path $PSScriptRoot -ChildPath 'vpn-lab.sh'
+            Invoke-AsRoot -Line @("script=`$(wslpath -u '$labScript') || exit 1", "sh `"`$script`" down '$($script:VpnLab)'") | Out-Null
+            InModuleScope OneDrivePinnedSync -Parameters @{ Distribution = $script:Distribution; Name = $script:VpnName } {
+                Invoke-WslHelper -Distribution $Distribution -AsRoot -Verb 'vpn-remove' -Argument @($Name) -TimeoutSeconds 60
+            } | Out-Null
+        }
+    }
+
+    It 'stores the profile it made, as root, through wsl.exe' {
+        if ($script:VpnUnusable) { Set-ItResult -Skipped -Because $script:VpnUnusable; return }
+        $made = InModuleScope OneDrivePinnedSync -Parameters @{ Text = $script:VpnProfileText } { ConvertTo-TunnelProfile -Text $Text }
+        $made.Problems | Should -BeNullOrEmpty
+        @($made.LeftOut | ForEach-Object { $_.Name }) | Should -Be @('redirect-gateway', 'dhcp-option', 'script-security', 'up', 'block-outside-dns', 'verb')
+        $encoded = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($made.Text))
+        $stored = InModuleScope OneDrivePinnedSync -Parameters @{ Distribution = $script:Distribution; Name = $script:VpnName; Profile = $encoded } {
+            Invoke-WslHelper -Distribution $Distribution -AsRoot -Verb 'vpn-store' -Argument @($Name, $Profile, '-', '-') -TimeoutSeconds 60
+        }
+        $stored.ExitCode | Should -Be 0 -Because (Get-Said $stored)
+        Get-Value $stored 'stored' | Should -Be 'yes'
+
+        $state = InModuleScope OneDrivePinnedSync -Parameters @{ Distribution = $script:Distribution; Name = $script:VpnName } { Get-VpnState -Distribution $Distribution -Name $Name }
+        $state.Answered | Should -BeTrue -Because $state.Failure
+        $state.Root | Should -BeTrue
+        $state.OpenVpn | Should -BeTrue
+        $state.Tunnel | Should -BeTrue
+        $state.Profile | Should -BeTrue
+        Write-Host "      Inside the distribution: $($state.Version)"
+    }
+
+    It 'brings the tunnel up through wsl.exe, reaches what is behind it, and takes it down again' {
+        if ($script:VpnUnusable) { Set-ItResult -Skipped -Because $script:VpnUnusable; return }
+        Test-Reached | Should -BeFalse
+        $tunnel = InModuleScope OneDrivePinnedSync -Parameters @{ Configuration = $script:VpnConfiguration } { Start-PushTunnel -Configuration $Configuration -LimitSeconds 300 }
+        try {
+            $tunnel.Up | Should -BeTrue -Because ($tunnel.Problem -join ' | ')
+            Test-Reached | Should -BeTrue
+            Get-ClientCount | Should -Be 1
+        }
+        finally {
+            InModuleScope OneDrivePinnedSync -Parameters @{ Tunnel = $tunnel } { Stop-PushTunnel -Tunnel $Tunnel }
+        }
+        Get-ClientCount | Should -Be 0
+        Test-Reached | Should -BeFalse
+    }
+
+    It 'takes the tunnel down when the tool that started it goes away' {
+        if ($script:VpnUnusable) { Set-ItResult -Skipped -Because $script:VpnUnusable; return }
+        # The tool, as a process of its own, which starts the tunnel and then does nothing.
+        $holder = Join-Path -Path $TestDrive -ChildPath 'hold-tunnel.ps1'
+        Set-Content -LiteralPath $holder -Value @'
+param([string] $Module, [string] $Distribution, [string] $Name, [string] $Address)
+Import-Module -Name $Module -Force
+$configuration = [pscustomobject]@{ Name = $Name; WslDistribution = $Distribution; VpnAddress = $Address }
+$tunnel = & (Get-Module -Name OneDrivePinnedSync) { param($Configuration) Start-PushTunnel -Configuration $Configuration -LimitSeconds 600 } $configuration
+[Console]::Out.WriteLine("up=$($tunnel.Up) $($tunnel.Problem -join ' | ')")
+Start-Sleep -Seconds 600
+'@
+        $module = Join-Path -Path (Join-Path -Path (Join-Path -Path (Split-Path -Parent $PSScriptRoot) -ChildPath 'windows') -ChildPath 'OneDrivePinnedSync') -ChildPath 'OneDrivePinnedSync.psd1'
+        $startInfo = New-Object -TypeName System.Diagnostics.ProcessStartInfo
+        $startInfo.FileName = (Get-Process -Id $PID).Path
+        $startInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" "{1}" {2} {3} {4}' -f $holder, $module, $script:Distribution, $script:VpnName, $script:VpnAddress
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+        $child = New-Object -TypeName System.Diagnostics.Process
+        $child.StartInfo = $startInfo
+        [void]$child.Start()
+        try {
+            $null = $child.StandardError.ReadToEndAsync()
+            $line = $child.StandardOutput.ReadLineAsync()
+            [void]$line.Wait(150000)
+            $said = ''
+            if ($line.IsCompleted) { $said = [string]$line.Result }
+            $said | Should -BeLike 'up=True*' -Because 'the tunnel has to be up before the tool is ended'
+            Test-Reached | Should -BeTrue
+
+            # The tool goes away, as when its window is closed or a scheduled run is ended.
+            $child.Kill()
+            [void]$child.WaitForExit(10000)
+            $gone = $false
+            for ($waited = 0; $waited -lt 60 -and -not $gone; $waited++) {
+                Start-Sleep -Milliseconds 500
+                $gone = ((Get-ClientCount) -eq 0)
+            }
+            $gone | Should -BeTrue -Because 'OpenVPN is to end inside the distribution when the tool has gone'
+            Test-Reached | Should -BeFalse
+        }
+        finally {
+            if (-not $child.HasExited) { $child.Kill() }
+            $child.Dispose()
+        }
     }
 }

@@ -30,11 +30,13 @@ $script:PrereqCatalog = [ordered]@{
     'source-folder'    = 'Source folder'
     'pinned-files'     = 'Files kept on this device'
     'wsl-source'       = 'Source folder visible from WSL'
+    'vpn-tunnel'       = 'VPN tunnel inside WSL'
     'remote-host'      = 'Linux host reachable'
     'ssh-setup'        = 'SSH key and host identity inside WSL'
     'ssh-login'        = 'Sign-in to the Linux host'
 }
 $script:SystemCheck = @('os', 'powershell', 'script-policy', 'onedrive-client', 'synced-locations', 'wsl', 'wsl-tools', 'config', 'schedule')
+# (A configuration that uses the VPN add-on has one more, vpn-tunnel, before remote-host.)
 $script:ConfigurationCheck = @('source-folder', 'pinned-files', 'wsl-source', 'remote-host', 'ssh-setup', 'ssh-login')
 
 # What the push needs inside the Linux distribution.

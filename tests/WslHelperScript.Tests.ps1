@@ -109,6 +109,14 @@ Describe 'The helper script that runs inside WSL' -Skip:($script:LabProblem -ne 
             @{ Case = 'a package name with shell text in it'; Verb = 'install'; Argument = @('rsync;id') }
             @{ Case = 'a package name that looks like an option'; Verb = 'install'; Argument = @('--allow-unauthenticated') }
             @{ Case = 'an installation of nothing'; Verb = 'install'; Argument = @() }
+            @{ Case = 'a tunnel to an address that is a name'; Verb = 'vpn-hold'; Argument = @('team', 'linux-host.example.org', '60') }
+            @{ Case = 'a tunnel to an address with shell text in it'; Verb = 'vpn-hold'; Argument = @('team', '192.0.2.10;id', '60') }
+            @{ Case = 'a tunnel to an address that looks like an option'; Verb = 'vpn-hold'; Argument = @('team', '-oProxyCommand=id', '60') }
+            @{ Case = 'a tunnel for a time that is not a number'; Verb = 'vpn-hold'; Argument = @('team', '192.0.2.10', 'long') }
+            @{ Case = 'a tunnel without an address'; Verb = 'vpn-hold'; Argument = @('team') }
+            @{ Case = 'a VPN profile for a name that climbs out of its folder'; Verb = 'vpn-store'; Argument = @('../x', 'YQ==', '-', '-') }
+            @{ Case = 'a VPN profile with a value too few'; Verb = 'vpn-store'; Argument = @('team', 'YQ==') }
+            @{ Case = 'a look at the VPN of a name that cannot be one'; Verb = 'vpn-probe'; Argument = @('my team') }
         ) {
             $run = Invoke-LabHelper -Verb $Verb -Argument $Argument
             $run.ExitCode | Should -Be 64
@@ -146,6 +154,27 @@ Describe 'The helper script that runs inside WSL' -Skip:($script:LabProblem -ne 
             $expected = ''
             if (Get-Command -Name 'apt-get' -CommandType Application -ErrorAction SilentlyContinue) { $expected = 'apt-get' }
             Get-LabValue (Invoke-LabHelper -Verb 'probe') 'manager' | Should -Be $expected
+        }
+
+        It 'says what there is for a VPN tunnel, and writes nothing' {
+            $run = Invoke-LabHelper -Verb 'vpn-probe' -Argument @('team')
+            $run.ExitCode | Should -Be 0
+            Get-LabValue $run 'probe' | Should -Be 'complete'
+            Get-LabValue $run 'conf' | Should -Be 'no'
+            Get-LabValue $run 'root' | Should -BeIn @('yes', 'no')
+            Get-LabValue $run 'tun' | Should -BeIn @('yes', 'no')
+            Test-Path -LiteralPath $script:StateRoot | Should -BeFalse
+        }
+
+        It 'does nothing about a VPN tunnel for an account that is not root: <Verb>' -Skip:($script:IsRoot) -ForEach @(
+            @{ Verb = 'vpn-store'; Argument = @('team', 'YQ==', '-', '-') }
+            @{ Verb = 'vpn-hold'; Argument = @('team', '192.0.2.10', '60') }
+            @{ Verb = 'vpn-remove'; Argument = @('team') }
+        ) {
+            $run = Invoke-LabHelper -Verb $Verb -Argument $Argument
+            $run.ExitCode | Should -Be 1
+            Get-LabValue $run 'error' | Should -Be 'The VPN tunnel is handled as root inside the Linux distribution.'
+            Test-Path -LiteralPath $script:StateRoot | Should -BeFalse
         }
 
         It 'installs nothing for an account that is not root' -Skip:($script:IsRoot) {

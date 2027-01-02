@@ -127,8 +127,76 @@ function Get-ConfigurationPrerequisite {
         }
     }
 
+    # --- The VPN add-on, where the configuration uses it ---------------------------------
+    # The tunnel is only tried when the host does not answer without it: while a VPN on
+    # Windows is connected, a second connection with the same profile would cut it off.
+    $vpnAddress = [string](Get-PropertyValue $Configuration 'VpnAddress' '')
+    $vpnResult = $null
+    $via = ''
+    $vpnFix = "Run:  pinned-sync vpn $name"
+    if ($vpnAddress -ne '' -and $null -eq $inspect) {
+        $vpnResult = New-PrereqResult -Id 'vpn-tunnel' -Configuration $name -Status 'Skipped' -Detail $whyNot
+    }
+    elseif ($vpnAddress -ne '') {
+        $vpn = Get-VpnState -Distribution $distribution -Name $name
+        if (-not $vpn.Answered -or -not $vpn.Root) {
+            $vpnResult = New-PrereqResult -Id 'vpn-tunnel' -Configuration $name -Status 'ActionNeeded' `
+                -Detail "'$distribution' could not be asked as root about the VPN: $($vpn.Failure)" `
+                -Fix 'In a terminal run:  wsl --shutdown   Then run this check again.'
+        }
+        elseif (-not $vpn.Tunnel) {
+            $vpnResult = New-PrereqResult -Id 'vpn-tunnel' -Configuration $name -Status 'ActionNeeded' `
+                -Detail "'$distribution' has no tunnel device, which means it runs as WSL 1. The VPN add-on needs WSL 2." `
+                -Fix "In a terminal run:  wsl --set-version $distribution 2"
+        }
+        elseif (-not $vpn.OpenVpn) {
+            $repair = @()
+            if ([string](Get-PropertyValue $ToolState[$distribution] 'Manager' '') -eq 'apt-get') {
+                $repair = @(New-Repair -Kind 'Packages' -Distribution $distribution -Package @('openvpn'))
+            }
+            $vpnResult = New-PrereqResult -Id 'vpn-tunnel' -Configuration $name -Status 'ActionNeeded' `
+                -Detail "OpenVPN is not installed inside '$distribution'." `
+                -Fix "Start '$distribution' and install the package openvpn (on Debian and Ubuntu:  sudo apt-get install -y openvpn)." -Repair $repair
+        }
+        elseif (-not $vpn.Profile) {
+            $vpnResult = New-PrereqResult -Id 'vpn-tunnel' -Configuration $name -Status 'ActionNeeded' `
+                -Detail "No VPN profile is stored for this configuration inside '$distribution'." -Fix $vpnFix
+        }
+        elseif ((Get-HelperValue $inspect 'reach') -eq 'yes') {
+            $vpnResult = New-PrereqResult -Id 'vpn-tunnel' -Configuration $name -Status 'OK' `
+                -Detail "Not needed right now: the Linux host answers without it. OpenVPN and the profile are in place inside '$distribution', so a push starts the tunnel when the host does not answer."
+        }
+        else {
+            $tunnel = Start-PushTunnel -Configuration $Configuration -LimitSeconds 300
+            if (-not $tunnel.Up) {
+                $vpnResult = New-PrereqResult -Id 'vpn-tunnel' -Configuration $name -Status 'ActionNeeded' `
+                    -Detail (@('The Linux host does not answer from here, and the tunnel did not come up.') + @($tunnel.Problem)) `
+                    -Fix $vpnFix -Sensitive (@($vpnAddress) + @($tunnel.Problem))
+            }
+            else {
+                $through = $null
+                try {
+                    $arguments = @($name, [string]$Configuration.RemoteHost, [string]$Configuration.RemotePort, [string]$Configuration.RemoteUser, $source)
+                    $through = Invoke-WslHelper -Distribution $distribution -Verb 'inspect' -Argument $arguments -TimeoutSeconds 150 -Setting @{ PINNED_SYNC_VIA = $vpnAddress }
+                }
+                finally {
+                    Stop-PushTunnel -Tunnel $tunnel
+                }
+                if ($null -ne $through -and -not $through.TimedOut -and $through.ExitCode -eq 0) {
+                    # What follows is about the host as it is reached through the tunnel.
+                    $inspect = $through
+                    $via = $vpnAddress
+                }
+                $vpnResult = New-PrereqResult -Id 'vpn-tunnel' -Configuration $name -Status 'OK' `
+                    -Detail "The Linux host does not answer from here, so the tunnel was tried: it came up, and was closed again after the checks below. They were made through it, at $vpnAddress." `
+                    -Sensitive $vpnAddress
+            }
+        }
+    }
+
     if ($null -eq $inspect) {
         $results.Add((New-PrereqResult -Id 'wsl-source' -Configuration $name -Status 'Skipped' -Detail $whyNot))
+        if ($null -ne $vpnResult) { $results.Add($vpnResult) }
         $results.Add((New-PrereqResult -Id 'remote-host' -Configuration $name -Status 'Skipped' -Detail $whyNot))
         if ($setupProblem -ne '') {
             $results.Add((New-PrereqResult -Id 'ssh-setup' -Configuration $name -Status 'ActionNeeded' -Detail $setupProblem -Fix $sshFix))
@@ -161,9 +229,14 @@ function Get-ConfigurationPrerequisite {
     }
 
     # --- Linux host ---------------------------------------------------------------------
+    if ($null -ne $vpnResult) { $results.Add($vpnResult) }
     $target = "$($Configuration.RemoteHost) port $($Configuration.RemotePort)"
     $reachable = ((Get-HelperValue $inspect 'reach') -eq 'yes')
-    if ($reachable) {
+    if ($reachable -and $via -ne '') {
+        $results.Add((New-PrereqResult -Id 'remote-host' -Configuration $name -Status 'OK' `
+                    -Detail "An SSH server answers at $target, through the VPN tunnel." -Sensitive $Configuration.RemoteHost))
+    }
+    elseif ($reachable) {
         $results.Add((New-PrereqResult -Id 'remote-host' -Configuration $name -Status 'OK' `
                     -Detail "An SSH server answers at $target." -Sensitive $Configuration.RemoteHost))
     }

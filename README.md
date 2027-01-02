@@ -120,6 +120,7 @@ is also how you repair a setup after a host was reinstalled.
 | `pinned-sync list`          | Show the configurations                                                   |
 | `pinned-sync edit [name]`   | Change a configuration: folder, host, port, account, destination, names to skip |
 | `pinned-sync ssh [name]`    | Set up, repair or test SSH inside WSL for a configuration                 |
+| `pinned-sync vpn [name]`    | Set up or test a VPN tunnel inside WSL that a push starts when it needs it |
 | `pinned-sync check [name]`  | Report whether this computer and the configurations are ready             |
 | `pinned-sync fix [name]`    | Offer to put right what the check found and this tool can do itself       |
 | `pinned-sync push [name]`   | Copy the source folder to the Linux host, and check the result            |
@@ -325,6 +326,53 @@ run it and turn it off in the Task Scheduler of Windows. On the Linux host,
 `pinned-sync-verify --max-age` is the other half: it fails when the last push is older
 than you allow, whatever the reason.
 
+## A VPN tunnel for the push
+
+If the Linux host is only reachable through a VPN, a push can bring the tunnel up itself:
+inside WSL, for the length of the push, whatever the VPN client on Windows is doing.
+
+```
+.\pinned-sync.cmd vpn team
+```
+
+asks for your OpenVPN profile (an `.ovpn` file) and for the address the Linux host has on
+the VPN, and tests the tunnel. From then on:
+
+- **A push that cannot reach the host starts the tunnel, goes through it, and closes it.**
+  That goes for a scheduled push as well. The tunnel also comes down when the tool is
+  stopped or its window is closed: it is only up while the tool holds it.
+- **A push that reaches the host without the tunnel does not start it.** That is the case
+  while a VPN client on Windows is connected, or on the host's own network. Two
+  connections with one profile would cut each other off.
+- **Nothing but the push goes through the tunnel.** Its one route is to the Linux host.
+  The routes and name servers a VPN server hands out are not taken, so the rest of WSL,
+  and Windows, use the network as before.
+- **The host's identity is checked as before.** Through the tunnel the host is reached by
+  its address, because a name that only the VPN knows cannot be looked up from inside
+  WSL. It still has to show the identity you accepted for it under its name.
+
+What it makes of your profile, and where that is kept:
+
+- Your profile is not changed. The tool makes a copy for itself: files the profile names
+  (certificates, keys) are put inside it, and lines that run programs, set routes or name
+  servers, say where to log, or only mean something on Windows are left out. It tells
+  you which. OpenVPN is started with no leave to run programs at all.
+- If the VPN wants a user name and password, or the key in the profile has a password,
+  the tool asks for them once, without showing them.
+- The copy and those passwords are stored inside the Linux distribution, in root's
+  folder `~/.config/onedrive-pinned-sync/<name>`, readable by root only. They are not in
+  the settings file. Anyone who can use your Windows account can be root in its Linux
+  distributions and read them: the same as for the profile on Windows.
+
+What it needs: WSL 2 (WSL 1 has no tunnel device), OpenVPN inside the distribution, which
+the tool offers to install, and a profile that can sign in without a person. A VPN that
+asks for a one-time code at every sign-in cannot be used this way, and neither can a
+certificate that lives in the Windows certificate store or on a smart card.
+
+`pinned-sync vpn <name>` again tests the tunnel or takes another profile;
+`pinned-sync vpn <name> -Off` stops using it and deletes what was stored.
+`pinned-sync check` tries the tunnel when the host does not answer without it.
+
 ## Checking the copy on the Linux host
 
 Every complete push leaves two files in the folder `.pinned-sync` at the top of the copy:
@@ -468,6 +516,7 @@ on this device**, and wait for OneDrive to finish downloading.
 | Windows               | `%LOCALAPPDATA%\onedrive-pinned-sync\state\<name>\`: what this computer remembers about its pushes (the last list, with sizes and times), and the working files of the push that is running. No secrets. Without it a push still works; it then deletes nothing. |
 | Windows, if you schedule pushes | One task in the Task Scheduler, `onedrive-pinned-sync`, and in `%LOCALAPPDATA%\onedrive-pinned-sync\state\` the log of the scheduled runs (`scheduled.log`, started afresh at about 1 MB) and the record of the last one (`scheduled-last.txt`) |
 | The WSL distribution  | `~/.config/onedrive-pinned-sync/<name>/`: the configuration's SSH key, the identity of its Linux host that you accepted, a one-line file used to test the sign-in, and an empty folder the push uses when it deletes |
+| The WSL distribution, for root, if you use the VPN add-on | `/root/.config/onedrive-pinned-sync/<name>/`: the copy of the OpenVPN profile the tool uses, the user name and password or the password of the key if the VPN needs them, and the log of the last tunnel. Readable by root only. |
 | The Linux host, by you | What you paste there during setup: the destination folder, two small files in it (`.pinned-sync/target`, which names the configuration, and `.pinned-sync/host`, which says which form of the commands was run), one line in `~/.ssh/authorized_keys`, and the script that line names, `~/.local/share/onedrive-pinned-sync/receive` |
 | The Linux host, by a push | The files of the copy and, in `.pinned-sync/`, the list (`manifest`), the record of the push (`status`) and a folder for files that are arriving (`tmp`) |
 
@@ -533,6 +582,12 @@ it:
   could never be verified with other files in it, so the commands stop. Choose a new
   folder with `pinned-sync edit <name>`, or move the files out of that one, then run
   `pinned-sync ssh <name>` for the commands again.
+- **"Not pushed: The Linux host does not answer, and the VPN tunnel did not come up."**
+  The lines above it say why: the VPN server did not answer, it refused the sign-in, or
+  OpenVPN does not accept the profile. `pinned-sync vpn <name>` tests the tunnel on its
+  own and takes another profile. If the VPN on Windows was connected and the host still
+  did not answer, the tunnel was tried beside it, and the two got in each other's way:
+  try again.
 - **"Another instance of rrsync is already accessing this directory"**, or **"another
   session has the destination folder"**. A push was cut off, and the Linux host has not
   noticed yet that its connection is gone; or another computer is pushing to the same
@@ -603,6 +658,7 @@ $result.Pushed    # $true when the copy is complete and was checked
   the time of its last change.
 - It does not push when nobody is signed in to Windows: the scheduled task runs as you,
   in your session.
+- Its VPN tunnel is OpenVPN only, and only for a profile that signs in without a person.
 - It installs nothing without asking, and inside WSL only with `apt-get`.
 
 ## Roadmap
@@ -619,6 +675,7 @@ $result.Pushed    # $true when the copy is complete and was checked
       inside it), after asking
 - [x] `pinned-sync schedule`: a task in the Windows Task Scheduler that pushes every
       configuration
+- [x] `pinned-sync vpn`: an OpenVPN tunnel inside WSL, up for the length of a push
 - [ ] A guarded two-way mode, designed on paper first
 
 ## Development

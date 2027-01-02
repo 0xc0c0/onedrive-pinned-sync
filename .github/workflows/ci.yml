@@ -31,6 +31,7 @@ jobs:
           .githooks/pre-commit
           .githooks/commit-msg
           tests/check-hygiene.test.sh
+          tests/vpn-lab.sh
           windows/OneDrivePinnedSync/Resources/pinned-sync-wsl.sh
           windows/OneDrivePinnedSync/Resources/pinned-sync-receive.sh
 
@@ -88,11 +89,13 @@ jobs:
 
       # zsh and busybox are there because the commands shown for the Linux host are
       # pasted, in the tests, into every shell a person is likely to use.
-      - name: Install an SSH server, rsync and the shells
+      # OpenVPN is there for the tests of the VPN add-on, which set up a VPN server in a
+      # network of its own on this machine and bring a tunnel to it up and down, as root.
+      - name: Install an SSH server, rsync, the shells and OpenVPN
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends openssh-server rsync zsh
+          sudo apt-get install -y --no-install-recommends openssh-server rsync zsh openvpn
           command -v busybox >/dev/null || sudo apt-get install -y --no-install-recommends busybox-static
           command -v shellcheck >/dev/null || sudo apt-get install -y --no-install-recommends shellcheck
 
@@ -101,10 +104,23 @@ jobs:
           Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
           Install-Module -Name Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99 -Scope CurrentUser -Force -SkipPublisherCheck
 
+      # Ubuntu confines OpenVPN to the folders it names for it. The tests keep the VPN
+      # they set up, and what the tool stores, under /tmp, so that nothing of this
+      # machine's own is touched: for that, the confinement is lifted here. (Inside WSL
+      # there is none.)
+      - name: Let OpenVPN read the files of the tests
+        shell: bash
+        run: |
+          if [ -f /etc/apparmor.d/openvpn ]; then
+            sudo apparmor_parser -R /etc/apparmor.d/openvpn || true
+          fi
+
       - name: Test
         env:
           # A missing tool is an error here, not a reason to skip.
           PINNED_SYNC_REQUIRE_LAB: '1'
+          # Lets the tests of a real VPN tunnel be root and change this machine's network.
+          PINNED_SYNC_VPN_TESTS: '1'
         run: ./build/Invoke-Tests.ps1
 
   # What only Windows can show: that a request, its values and the script get into a
@@ -154,4 +170,6 @@ jobs:
           PINNED_SYNC_REQUIRE_LAB: '1'
           # Lets one test install a package inside the distribution, which it may do here.
           PINNED_SYNC_WSL_INSTALL_TESTS: '1'
+          # Lets the tests of a real VPN tunnel be root inside the distribution.
+          PINNED_SYNC_VPN_TESTS: '1'
         run: ./build/Invoke-Tests.ps1 -Path tests/Wsl.Tests.ps1

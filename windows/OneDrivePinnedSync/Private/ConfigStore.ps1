@@ -118,6 +118,8 @@ function ConvertFrom-ConfigurationData {
         RemotePath      = ''
         WslDistribution = ''
         Exclude         = @($script:DefaultExclude)
+        # The address the Linux host has on a VPN; '' when the VPN add-on is not used.
+        VpnAddress      = ''
     }
 
     if ($null -eq $Data -or $Data -isnot [System.Management.Automation.PSCustomObject]) {
@@ -162,6 +164,13 @@ function ConvertFrom-ConfigurationData {
     }
     else { $problems.Add("$label has no usable WSL distribution name.") }
 
+    $address = Get-PropertyValue (Get-PropertyValue $Data 'vpn') 'address' ''
+    if ($null -eq $address) { $address = '' }
+    if ($address -is [string] -and ($address -eq '' -or (Get-AddressProblem -Value $address) -eq '')) {
+        $configuration.VpnAddress = $address
+    }
+    else { $problems.Add("$label has no usable address for its Linux host on the VPN.") }
+
     $excludeProperty = $Data.PSObject.Properties['exclude']
     if ($null -ne $excludeProperty) {
         $patterns = @($excludeProperty.Value)
@@ -188,7 +197,7 @@ function ConvertTo-ConfigurationData {
         [Parameter(Mandatory = $true)] $Configuration
     )
 
-    return [ordered]@{
+    $data = [ordered]@{
         name    = [string]$Configuration.Name
         source  = [string]$Configuration.Source
         library = [string]$Configuration.Library
@@ -203,6 +212,11 @@ function ConvertTo-ConfigurationData {
         }
         exclude = [string[]]@($Configuration.Exclude)
     }
+    # Only where the VPN add-on is used. The profile and what it signs in with are not
+    # settings: they are kept inside the Linux distribution, for root only.
+    $address = [string](Get-PropertyValue $Configuration 'VpnAddress' '')
+    if ($address -ne '') { $data['vpn'] = [ordered]@{ address = $address } }
+    return $data
 }
 
 function Read-PinnedSyncConfigFile {

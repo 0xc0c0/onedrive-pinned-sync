@@ -26,6 +26,17 @@
 #   remove  NAME                           delete the configuration's folder
 #   install PACKAGE...                     as root: install packages this tool needs, with apt-get
 #
+# The VPN add-on. These run as root, because a tunnel needs root; what they keep is in
+# root's own folder of the same kind, and is readable by root only.
+#
+#   vpn-probe  NAME                        is OpenVPN there, is there a tunnel device, is a profile stored
+#   vpn-store  NAME PROFILE LOGIN KEYPASS  store the profile and what it needs to sign in (each as
+#                                          base64, or - for none)
+#   vpn-hold   NAME ADDRESS SECONDS        bring the tunnel up with a route to ADDRESS and nothing else,
+#                                          and keep it up until standard input closes, "release"
+#                                          arrives on it, or SECONDS have passed; then take it down
+#   vpn-remove NAME                        delete what vpn-store stored
+#
 # The push. Each of these runs rsync against the destination folder on the Linux host. The
 # Windows side decides what is copied and what is deleted, and hands that over as files in
 # a working folder (RUN); SOURCE is the folder being copied. Both are Windows paths.
@@ -42,6 +53,10 @@
 #   extras  NAME HOST PORT USER RUN SOURCE             dry run: what is at the destination and not in the source
 #   finish  NAME HOST PORT USER RUN                    put the list and the record of the push at the destination
 #
+# PINNED_SYNC_VIA, if set, is the address at which the Linux host is reached through the
+# tunnel. Requests then connect to that address, and still hold the host to the identity
+# that was accepted under its name.
+#
 # Exit codes: 0 done, 1 failed, 3 the host did not answer, 64 an argument cannot be used.
 # For the push requests, 0 means that rsync was run; how that went is in the answer.
 #
@@ -52,6 +67,8 @@
 # connection at all, and fetching a host's identity normally makes one.
 
 set -u
+# No value here is ever meant as a pattern for file names.
+set -f
 
 # Set to 1 by a Windows side that keeps its end of standard input open for as long as it
 # is there. rsync is then ended as soon as that end closes: when the tool is stopped with
@@ -67,6 +84,9 @@ HOST_SETUP=${PINNED_SYNC_HOST_SETUP:-}
 case "$HOST_SETUP" in
     *[!0-9]*) HOST_SETUP='' ;;
 esac
+
+# The address of the Linux host through the VPN tunnel; empty when no tunnel is in use.
+VIA=${PINNED_SYNC_VIA:-}
 
 say() {
     printf '@@%s=%s\n' "$1" "$2"
@@ -119,9 +139,27 @@ use_target() {
     # The way the host is written in a known_hosts file, and in an rsync destination.
     KNOWN_AS=$HOST
     [ "$PORT" = 22 ] || KNOWN_AS="[$HOST]:$PORT"
-    case "$HOST" in
-        *:*) RSYNC_HOST="[$HOST]" ;;
-        *) RSYNC_HOST=$HOST ;;
+    # Where to connect: the host itself, or its address through the tunnel.
+    CONNECT=$HOST
+    if [ -n "$VIA" ]; then
+        use_address "$VIA"
+        CONNECT=$VIA
+    fi
+    case "$CONNECT" in
+        *:*) RSYNC_HOST="[$CONNECT]" ;;
+        *) RSYNC_HOST=$CONNECT ;;
+    esac
+}
+
+# An IP address, written out: nothing that has to be looked up, and nothing a shell or
+# a program could take for an option.
+use_address() {
+    case "$1" in
+        '' | [!0-9A-Fa-f]* | *[!0-9A-Fa-f.:]*) fail "This is not an address that can be used: $1" 64 ;;
+    esac
+    case "$1" in
+        *.* | *:*) ;;
+        *) fail "This is not an address that can be used: $1" 64 ;;
     esac
 }
 
@@ -139,6 +177,9 @@ ssh_options() {
     SSH_OPTIONS="$SSH_OPTIONS -o UserKnownHostsFile=$DIR/known_hosts -o GlobalKnownHostsFile=/dev/null"
     SSH_OPTIONS="$SSH_OPTIONS -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o PreferredAuthentications=publickey"
     SSH_OPTIONS="$SSH_OPTIONS -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+    # Through the tunnel the host is reached by address. It must still show the identity
+    # that was accepted for it under its name.
+    [ -z "$VIA" ] || SSH_OPTIONS="$SSH_OPTIONS -o HostKeyAlias=$KNOWN_AS"
 }
 
 make_folder() {
@@ -339,7 +380,7 @@ try_login() {
     # it, not from a message that repeats the request. ("true" would prove nothing:
     # rrsync accepts it as a connection test.)
     # shellcheck disable=SC2086,SC2016 # the options are meant to be split; the sum is for the far side
-    said=$(ssh -n $SSH_OPTIONS -p "$PORT" -l "$ACCOUNT" "$HOST" 'echo pinned-sync-shell-$((40+2))' 2>&1)
+    said=$(ssh -n $SSH_OPTIONS -p "$PORT" -l "$ACCOUNT" "$CONNECT" 'echo pinned-sync-shell-$((40+2))' 2>&1)
     code=$?
 
     if printf '%s\n' "$said" | grep -q 'pinned-sync-shell-42'; then
@@ -482,6 +523,196 @@ do_install() {
     # one of its sources is out of reach, installing is tried all the same.
     run_apt refreshed update
     run_apt installed install -y --no-install-recommends "$@"
+}
+
+# ---- The VPN add-on ---------------------------------------------------------------------
+
+need_root() {
+    [ "$(id -u)" = 0 ] || fail 'The VPN tunnel is handled as root inside the Linux distribution.'
+}
+
+# Whether a process is there and running (not one that has ended and is waiting to be
+# collected).
+alive() {
+    [ -d "/proc/$1" ] && ! grep -q '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null
+}
+
+# Decodes one stored value into a file that only root can read; "-" removes the file.
+store_value() {
+    if [ "$1" = - ]; then
+        rm -f "$2"
+        return 0
+    fi
+    case "$1" in
+        *[!A-Za-z0-9+/=]*) fail 'A value for the VPN did not arrive whole.' 64 ;;
+    esac
+    ( umask 077 && printf '%s' "$1" | base64 -d > "$2.new" ) || fail "Could not write $2"
+    mv -f "$2.new" "$2" || fail "Could not write $2"
+    chmod 600 "$2"
+}
+
+do_vpn_probe() {
+    root=no
+    [ "$(id -u)" != 0 ] || root=yes
+    say root "$root"
+    program=$(command -v openvpn 2>/dev/null) || program=''
+    say openvpn "$program"
+    if [ -n "$program" ]; then
+        say version "$(openvpn --version 2>/dev/null | head -n 1 | cut -c1-80)"
+    fi
+    # WSL 1 has no such device; WSL 2 does.
+    if [ -c /dev/net/tun ]; then say tun yes; else say tun no; fi
+    for part in conf auth keypass; do
+        if [ -s "$DIR/vpn.$part" ]; then say "$part" yes; else say "$part" no; fi
+    done
+    say probe complete
+}
+
+do_vpn_store() {
+    need_root
+    mkdir -p "$DIR" || fail "Could not create $DIR"
+    chmod 700 "$STATE_ROOT" "$DIR" || fail "Could not protect $DIR"
+    store_value "$1" "$DIR/vpn.conf"
+    store_value "$2" "$DIR/vpn.auth"
+    store_value "$3" "$DIR/vpn.keypass"
+    [ -s "$DIR/vpn.conf" ] || fail 'The VPN profile is empty.'
+    say stored yes
+}
+
+do_vpn_remove() {
+    need_root
+    found=absent
+    for part in conf auth keypass log pid; do
+        if [ -e "$DIR/vpn.$part" ]; then
+            found=yes
+            rm -f "$DIR/vpn.$part" || fail "Could not delete $DIR/vpn.$part"
+        fi
+    done
+    rmdir "$DIR" 2>/dev/null || true
+    say removed "$found"
+}
+
+# Ends an OpenVPN that this script started for this configuration, if one is still there.
+stop_tunnel() {
+    old=$(cat "$DIR/vpn.pid" 2>/dev/null)
+    case "$old" in
+        '' | *[!0-9]*) rm -f "$DIR/vpn.pid"; return 0 ;;
+    esac
+    if alive "$old" && [ "$(cat "/proc/$old/comm" 2>/dev/null)" = openvpn ]; then
+        kill -TERM "$old" 2>/dev/null
+        waited=0
+        while alive "$old" && [ "$waited" -lt 10 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        ! alive "$old" || kill -KILL "$old" 2>/dev/null
+    fi
+    rm -f "$DIR/vpn.pid"
+}
+
+# Why the tunnel did not come up, going by what OpenVPN wrote, and the last of what it wrote.
+tunnel_reasons() {
+    cause=unknown
+    if grep -q 'AUTH_FAILED' "$DIR/vpn.log" 2>/dev/null; then cause=login
+    elif grep -qi 'private key password verification failed\|bad decrypt\|Error: private key password' "$DIR/vpn.log" 2>/dev/null; then cause=keypass
+    elif grep -qi "neither stdin nor stderr are a tty\|can't ask for" "$DIR/vpn.log" 2>/dev/null; then cause=asks
+    elif grep -qi 'Cannot open TUN/TAP dev\|Cannot allocate TUN/TAP dev\|TUNSETIFF' "$DIR/vpn.log" 2>/dev/null; then cause=device
+    elif grep -q 'Options error' "$DIR/vpn.log" 2>/dev/null; then cause=profile
+    elif grep -qi 'TLS key negotiation failed\|TLS handshake failed\|Connection refused\|Network is unreachable\|Cannot resolve host address\|RESOLVE:\|connect-retry-max' "$DIR/vpn.log" 2>/dev/null; then cause=server
+    fi
+    say cause "$cause"
+    # Without the time at the front of each line.
+    sed 's/^[0-9][0-9-]* [0-9:]* //' "$DIR/vpn.log" 2>/dev/null | details
+}
+
+# Brings the tunnel up and keeps it until the Windows side lets go of it.
+#
+# OpenVPN is given the stored profile, and on top of it: no routes and no name servers
+# from the VPN server (--route-nopull), one route, to the address of the Linux host, and
+# no programs to run (--script-security 1). So nothing but the push goes through the
+# tunnel, and the rest of the computer's network stays as it is.
+#
+# It is kept up while standard input (number 3, see the last line of this file) stays
+# open and no line "release" arrives on it. So it comes down when the push is over, and
+# also when the tool is stopped or goes away. SECONDS is a last resort on top of that.
+do_vpn_hold() {
+    address=$1
+    limit=$2
+    need_root
+    command -v openvpn >/dev/null 2>&1 || fail 'OpenVPN is not installed inside the Linux distribution.'
+    [ -c /dev/net/tun ] || fail 'This Linux distribution has no tunnel device (/dev/net/tun). The VPN add-on needs WSL 2.'
+    [ -s "$DIR/vpn.conf" ] || fail 'No VPN profile is stored for this configuration inside the Linux distribution.'
+
+    stop_tunnel
+    ( umask 077 && : > "$DIR/vpn.log" ) || fail "Could not write $DIR/vpn.log"
+
+    set -- --config "$DIR/vpn.conf" --script-security 1 --route-nopull --auth-retry none --verb 3
+    case "$address" in
+        *:*) set -- "$@" --route-ipv6 "$address/128" ;;
+        *) set -- "$@" --route "$address" 255.255.255.255 ;;
+    esac
+    [ ! -s "$DIR/vpn.auth" ] || set -- "$@" --auth-user-pass "$DIR/vpn.auth"
+    [ ! -s "$DIR/vpn.keypass" ] || set -- "$@" --askpass "$DIR/vpn.keypass"
+
+    openvpn "$@" >> "$DIR/vpn.log" 2>&1 </dev/null 3<&- &
+    tunnel=$!
+    echo "$tunnel" > "$DIR/vpn.pid"
+    trap 'stop_tunnel' EXIT
+    trap 'exit 1' INT TERM HUP
+
+    # Up to a minute and a quarter for it to connect.
+    state=slow
+    waited=0
+    while [ "$waited" -lt 75 ]; do
+        if grep -q 'Initialization Sequence Completed' "$DIR/vpn.log" 2>/dev/null; then
+            state=up
+            break
+        fi
+        if ! alive "$tunnel"; then
+            state=ended
+            break
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if [ "$state" != up ]; then
+        say vpn failed
+        say ended "$state"
+        tunnel_reasons
+        return 0
+    fi
+    say vpn up
+    say waited "$waited"
+
+    # Keep it until the Windows side lets go, OpenVPN ends by itself, or time is up.
+    flag="$DIR/vpn.release"
+    rm -f "$flag"
+    (
+        while IFS= read -r line <&3; do
+            [ "$line" != release ] || break
+        done
+        : > "$flag"
+    ) >/dev/null 2>&1 &
+    watch=$!
+    how=released
+    kept=0
+    while [ ! -e "$flag" ]; do
+        if ! alive "$tunnel"; then
+            how=ended
+            break
+        fi
+        if [ "$kept" -ge "$limit" ]; then
+            how=expired
+            break
+        fi
+        sleep 1
+        kept=$((kept + 1))
+    done
+    kill "$watch" 2>/dev/null
+    rm -f "$flag"
+    stop_tunnel
+    say vpn down
+    say how "$how"
 }
 
 # ---- The push --------------------------------------------------------------------------
@@ -750,6 +981,28 @@ main() {
         install)
             [ $# -ge 1 ] || fail 'install needs the names of the packages.' 64
             do_install "$@"
+            ;;
+        vpn-probe | vpn-remove)
+            [ $# -eq 1 ] || fail "$verb needs a configuration name." 64
+            need_home
+            use_name "$1"
+            if [ "$verb" = vpn-probe ]; then do_vpn_probe; else do_vpn_remove; fi
+            ;;
+        vpn-store)
+            [ $# -eq 4 ] || fail 'vpn-store needs a configuration name, a profile, a sign-in and a key password.' 64
+            need_home
+            use_name "$1"
+            do_vpn_store "$2" "$3" "$4"
+            ;;
+        vpn-hold)
+            [ $# -eq 3 ] || fail 'vpn-hold needs a configuration name, an address and a number of seconds.' 64
+            need_home
+            use_name "$1"
+            use_address "$2"
+            case "$3" in
+                '' | *[!0-9]*) fail "This number of seconds cannot be used: $3" 64 ;;
+            esac
+            do_vpn_hold "$2" "$3"
             ;;
         compare | mark | finish)
             [ $# -eq 5 ] || fail "$verb needs a configuration name, a host, a port, an account and a working folder." 64

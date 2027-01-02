@@ -26,6 +26,10 @@ function Invoke-PinnedSyncPush {
 
     If files change while a push runs, it starts again, once.
 
+    Where the configuration uses the VPN add-on (pinned-sync vpn) and the Linux host
+    does not answer, the push starts an OpenVPN tunnel inside WSL, goes through it, and
+    closes it when it is over.
+
     .PARAMETER Name
     The configuration to push.
 
@@ -93,6 +97,8 @@ function Invoke-PinnedSyncPush {
         return (New-PushOutcome -Name $configurationName -Problem 'Another push of this configuration is running.')
     }
 
+    # The way to the Linux host: a VPN tunnel, if the push has to start one.
+    $route = [pscustomobject]@{ Tunnel = $null; Via = '' }
     try {
         $round = @{
             Configuration      = $configuration
@@ -100,6 +106,7 @@ function Invoke-PinnedSyncPush {
             Preview            = $Preview
             Thorough           = $Thorough
             AllowLargeDeletion = $AllowLargeDeletion
+            Route              = $route
         }
         $outcome = Invoke-PushRound @round
         if ($outcome.Retry) {
@@ -111,6 +118,12 @@ function Invoke-PinnedSyncPush {
                 Write-UserLine 'The source is still changing. Push again when OneDrive has finished syncing and nobody is saving into the folder.'
             }
         }
+        if ($null -ne $route.Tunnel) {
+            Stop-PushTunnel -Tunnel $route.Tunnel
+            $route.Tunnel = $null
+            Write-UserLine ''
+            Write-UserLine 'The VPN tunnel is closed.'
+        }
         if ([string]$outcome.Problem -ne '') {
             # The last line says how it ended, whatever was said on the way.
             Write-UserLine ''
@@ -120,6 +133,8 @@ function Invoke-PinnedSyncPush {
         return $outcome
     }
     finally {
+        # Also when the push was stopped half-way: the tunnel never outlives it.
+        if ($null -ne $route.Tunnel) { Stop-PushTunnel -Tunnel $route.Tunnel }
         $lock.Dispose()
     }
 }

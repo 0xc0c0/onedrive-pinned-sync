@@ -10,6 +10,7 @@ function Invoke-PinnedSyncCommand {
       list            show the configurations
       edit [name]     change a configuration
       ssh [name]      set up, repair or test SSH inside WSL for a configuration
+      vpn [name]      set up or test a VPN tunnel inside WSL that a push starts when it needs it
       check [name]    report whether this computer and the configurations are ready
       fix [name]      offer to put right what the check found and this tool can do itself
       push [name]     copy the source folder to the Linux host, and check the result
@@ -55,7 +56,7 @@ function Invoke-PinnedSyncCommand {
     With schedule: how often, such as 15m, 1h, 4h or 1d. With it, nothing is asked.
 
     .PARAMETER Off
-    With schedule: remove the schedule.
+    With schedule: remove the schedule. With vpn: stop using the VPN add-on.
 
     .PARAMETER ShowWindow
     With schedule and -Every: show a console window while a scheduled push runs.
@@ -91,6 +92,7 @@ function Invoke-PinnedSyncCommand {
         '  pinned-sync list            Show the configurations'
         '  pinned-sync edit [name]     Change a configuration'
         '  pinned-sync ssh [name]      Set up, repair or test SSH inside WSL for a configuration'
+        '  pinned-sync vpn [name]      Set up or test a VPN tunnel inside WSL that a push starts when it needs it'
         '  pinned-sync check [name]    Report whether this computer and the configurations are ready'
         '  pinned-sync fix [name]      Offer to put right what the check found and this tool can do itself'
         '  pinned-sync push [name]     Copy the source folder to the Linux host, and check the result'
@@ -106,7 +108,7 @@ function Invoke-PinnedSyncCommand {
         '  -Thorough             With push: compare every file with the source by content afterwards'
         '  -AllowLargeDeletion   With push: let it delete more than half of the copy'
         '  -Every <how often>    With schedule: 15m, 1h, 4h, 1d or a number of minutes; nothing is asked'
-        '  -Off                  With schedule: remove the schedule'
+        '  -Off                  With schedule: remove the schedule. With vpn: stop using the tunnel'
         '  -ShowWindow           With schedule and -Every: show a console window while a scheduled push runs'
         ''
         'Settings are changed with these commands, not by editing the settings file.'
@@ -150,6 +152,13 @@ function Invoke-PinnedSyncCommand {
                 $file = Get-ValidConfigFile -ConfigPath $ConfigPath
                 $target = Resolve-ConfigurationName -File $file -Name $Name
                 if (Initialize-PinnedSyncSsh -Name $target -ConfigPath $file.Path) { return 0 }
+                return 1
+            }
+
+            'vpn' {
+                $file = Get-ValidConfigFile -ConfigPath $ConfigPath
+                $target = Resolve-ConfigurationName -File $file -Name $Name
+                if (Initialize-PinnedSyncVpn -Name $target -ConfigPath $file.Path -Off:$Off) { return 0 }
                 return 1
             }
 

@@ -400,6 +400,211 @@ function Invoke-Wsl {
     return Invoke-NativeCommand -FilePath 'wsl.exe' -ArgumentList $ArgumentList -Environment @{ WSL_UTF8 = '1' } -InputText $InputText -TimeoutSeconds $TimeoutSeconds -OnOutputLine $OnOutputLine -HoldInput:$HoldInput
 }
 
+function Start-HeldProcess {
+    # Starts a program that is to go on running, with its standard input kept open, and
+    # returns what is needed to read what it prints (Read-HeldLine) and to end it
+    # (Stop-HeldProcess). InputText, if given, is sent to it first. Returns $null when
+    # the program could not be started.
+    #
+    # The open input is the point: the program can take its closing as the sign that
+    # this PowerShell has gone away, however that came about.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Starts what the caller was asked to start.')]
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory = $true)] [string] $FilePath,
+        [AllowEmptyCollection()] [string[]] $ArgumentList = @(),
+        [hashtable] $Environment = @{},
+        [AllowEmptyString()] [string] $InputText = ''
+    )
+
+    $startInfo = New-Object -TypeName System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $FilePath
+    $startInfo.Arguments = @($ArgumentList | ForEach-Object { ConvertTo-NativeArgument -Argument $_ }) -join ' '
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $startInfo.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    foreach ($name in @($Environment.Keys)) {
+        $startInfo.EnvironmentVariables[[string]$name] = [string]$Environment[$name]
+    }
+
+    $process = New-Object -TypeName System.Diagnostics.Process
+    $process.StartInfo = $startInfo
+    try {
+        [void]$process.Start()
+    }
+    catch {
+        Write-Verbose "Could not start ${FilePath}: $($_.Exception.Message)"
+        return $null
+    }
+
+    $inputPipe = $process.StandardInput.BaseStream
+    try {
+        if ($InputText -ne '') {
+            $bytes = (New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false).GetBytes($InputText)
+            $inputPipe.Write($bytes, 0, $bytes.Length)
+            $inputPipe.Flush()
+        }
+    }
+    catch {
+        Write-Verbose "Could not send the input of ${FilePath}: $($_.Exception.Message)"
+    }
+
+    return [pscustomobject]@{
+        Process = $process
+        Input   = $inputPipe
+        # What it prints as errors is read and dropped, so that it never has to wait.
+        Errors  = $process.StandardError.ReadToEndAsync()
+        Pending = $process.StandardOutput.ReadLineAsync()
+        # Set once the program has stopped printing.
+        Ended   = $false
+    }
+}
+
+function Read-HeldLine {
+    # The next line a held program prints, or $null when none came within the time. When
+    # it has stopped printing for good, Ended is set on what Start-HeldProcess returned.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)] $Held,
+        [ValidateRange(0, 600000)] [int] $TimeoutMilliseconds = 1000
+    )
+
+    if ($Held.Ended -or $null -eq $Held.Pending) {
+        $Held.Ended = $true
+        return $null
+    }
+    $arrived = $false
+    try {
+        $arrived = $Held.Pending.Wait($TimeoutMilliseconds)
+    }
+    catch {
+        $arrived = $true
+    }
+    if (-not $arrived) { return $null }
+
+    $line = $null
+    if ($Held.Pending.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) { $line = $Held.Pending.Result }
+    if ($null -eq $line) {
+        $Held.Pending = $null
+        $Held.Ended = $true
+        return $null
+    }
+    $Held.Pending = $Held.Process.StandardOutput.ReadLineAsync()
+    return ([string]$line -replace "`0", '')
+}
+
+function Test-HeldProcess {
+    # Whether a held program is still running.
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory = $true)] $Held
+    )
+
+    try {
+        return (-not $Held.Process.HasExited)
+    }
+    catch {
+        return $false
+    }
+}
+
+function Stop-HeldProcess {
+    # Ends a held program: FinalText, if given, is sent to it, its input is closed, and
+    # it is given WaitSeconds to end by itself before it is stopped. Returns the lines it
+    # printed in that time.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Ends what Start-HeldProcess started.')]
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory = $true)] $Held,
+        [AllowEmptyString()] [string] $FinalText = '',
+        [ValidateRange(0, 600)] [int] $WaitSeconds = 20
+    )
+
+    $lines = New-Object -TypeName 'System.Collections.Generic.List[string]'
+    try {
+        if ($FinalText -ne '') {
+            $bytes = (New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false).GetBytes($FinalText)
+            $Held.Input.Write($bytes, 0, $bytes.Length)
+            $Held.Input.Flush()
+        }
+    }
+    catch {
+        Write-Verbose "The held program took no last word: $($_.Exception.Message)"
+    }
+    try {
+        $Held.Input.Close()
+    }
+    catch {
+        Write-Verbose "Closing the input of the held program failed: $($_.Exception.Message)"
+    }
+
+    $deadline = [System.DateTime]::UtcNow.AddSeconds($WaitSeconds)
+    while ([System.DateTime]::UtcNow -lt $deadline -and -not $Held.Ended) {
+        $line = Read-HeldLine -Held $Held -TimeoutMilliseconds 500
+        if ($null -ne $line) { $lines.Add($line) }
+    }
+    try {
+        if (-not $Held.Process.WaitForExit(2000)) {
+            $Held.Process.Kill()
+            [void]$Held.Process.WaitForExit(5000)
+        }
+    }
+    catch {
+        Write-Verbose "The held program could not be stopped: $($_.Exception.Message)"
+    }
+    $Held.Process.Dispose()
+    return $lines.ToArray()
+}
+
+function Start-HeldWsl {
+    # wsl.exe as a held program: the helper script, running inside a Linux distribution
+    # for as long as this side keeps its input open.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Starts what the caller was asked to start.')]
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [AllowEmptyString()] [string] $Distribution = '',
+        [switch] $AsRoot,
+        [Parameter(Mandatory = $true)] [string] $InputText
+    )
+
+    $arguments = @()
+    if ($Distribution -ne '') { $arguments += @('--distribution', $Distribution) }
+    if ($AsRoot) { $arguments += @('--user', 'root') }
+    $arguments += @('--exec', 'sh', '-s')
+    return (Start-HeldProcess -FilePath 'wsl.exe' -ArgumentList $arguments -Environment @{ WSL_UTF8 = '1' } -InputText $InputText)
+}
+
+function Get-VpnProfileCandidate {
+    # OpenVPN profiles in the places the OpenVPN client for Windows keeps them.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    $folders = @()
+    if ($env:USERPROFILE) { $folders += (Join-Path -Path (Join-Path -Path $env:USERPROFILE -ChildPath 'OpenVPN') -ChildPath 'config') }
+    if ($env:ProgramFiles) {
+        $folders += (Join-Path -Path (Join-Path -Path $env:ProgramFiles -ChildPath 'OpenVPN') -ChildPath 'config')
+        $folders += (Join-Path -Path (Join-Path -Path $env:ProgramFiles -ChildPath 'OpenVPN') -ChildPath 'config-auto')
+    }
+    $found = @(
+        foreach ($folder in $folders) {
+            if (Test-Path -LiteralPath $folder -PathType Container) {
+                Get-ChildItem -LiteralPath $folder -Filter '*.ovpn' -File -Recurse -Depth 2 -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
+            }
+        }
+    )
+    return @($found | Sort-Object -Unique)
+}
+
 function Wait-Seconds {
     # A pause between two tries. (A function of its own, so that tests need not wait.)
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'It waits for a number of seconds.')]

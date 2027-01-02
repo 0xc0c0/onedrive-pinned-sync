@@ -16,7 +16,10 @@ function Get-PinnedSyncPrerequisite {
     key and host identity inside WSL, and whether the sign-in works and is limited to the
     destination folder.
 
-    Three things go further than reading settings. When a Linux distribution is set up in
+    Where a configuration uses the VPN add-on and its Linux host does not answer, the
+    tunnel is brought up for the checks of that configuration and closed again.
+
+    Three more things go further than reading settings. When a Linux distribution is set up in
     WSL, a command is run inside it, which starts it if it was not running. Checking the
     Linux host makes a connection to its SSH port. And checking the sign-in signs in with
     the configuration's key and asks rsync for a dry run, which writes nothing. On a
