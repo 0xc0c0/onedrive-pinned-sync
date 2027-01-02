@@ -6,6 +6,8 @@ function Get-PinnedSyncPrerequisite {
 
     .DESCRIPTION
     Read-only: nothing is installed, created or changed, here or on the Linux host.
+    Where this tool could put something right itself, the result says so in Repair, and
+    Repair-PinnedSyncPrerequisite (pinned-sync fix) offers to do it.
 
     Once for the computer, it looks at the Windows and PowerShell versions, script policy,
     the OneDrive client and what it syncs, WSL and the tools inside it, and the settings
@@ -178,11 +180,13 @@ function Get-PinnedSyncPrerequisite {
 
         if ($distributionNames.Count -eq 0) {
             $results.Add((New-PrereqResult -Id 'wsl' -Status 'ActionNeeded' `
-                        -Detail 'WSL has no Linux distribution set up for this Windows account.' -Fix $installFix))
+                        -Detail 'WSL has no Linux distribution set up for this Windows account.' -Fix $installFix `
+                        -Repair (New-Repair -Kind 'InstallWsl')))
         }
         elseif ($usable.Count -eq 0) {
             $results.Add((New-PrereqResult -Id 'wsl' -Status 'ActionNeeded' `
-                        -Detail "WSL only has distributions that other programs keep for their own use ($($distributionNames -join ', '))." -Fix $installFix))
+                        -Detail "WSL only has distributions that other programs keep for their own use ($($distributionNames -join ', '))." -Fix $installFix `
+                        -Repair (New-Repair -Kind 'InstallWsl')))
         }
         else {
             $wslUsable = $true
@@ -212,28 +216,34 @@ function Get-PinnedSyncPrerequisite {
 
         $detail = @()
         $fixes = @()
+        $repairs = @()
         foreach ($distribution in $inUse) {
             $state = Get-WslToolStatus -Distribution $distribution
             $toolState[$distribution] = $state
             if ($state.TimedOut) {
                 $detail += "'$distribution' did not answer in time."
                 $fixes += $restartFix
+                $repairs += New-Repair -Kind 'Terminate' -Distribution $distribution
             }
             elseif (-not $state.Answered) {
                 $detail += "'$distribution' could not run a command:"
                 $detail += @($state.Output | Select-Object -First 3 | ForEach-Object { "  $_" })
                 $fixes += $restartFix
+                $repairs += New-Repair -Kind 'Terminate' -Distribution $distribution
             }
             elseif (@($state.Missing).Count -gt 0) {
                 $detail += "Missing inside '$distribution': $(@($state.Missing) -join ', ')."
                 $fixes += "Start '$distribution' and run:  sudo apt-get update && sudo apt-get install -y rsync openssh-client   (Debian and Ubuntu; other distributions have their own package manager.)"
+                if ([string](Get-PropertyValue $state 'Manager' '') -eq 'apt-get') {
+                    $repairs += New-Repair -Kind 'Packages' -Distribution $distribution -Package (Get-WslPackageName -Tool $state.Missing)
+                }
             }
             else {
                 $detail += "rsync and the SSH tools are installed in '$distribution'."
             }
         }
         if ($fixes.Count -gt 0) {
-            $results.Add((New-PrereqResult -Id 'wsl-tools' -Status 'ActionNeeded' -Detail $detail -Fix (@($fixes | Select-Object -Unique) -join '   ')))
+            $results.Add((New-PrereqResult -Id 'wsl-tools' -Status 'ActionNeeded' -Detail $detail -Fix (@($fixes | Select-Object -Unique) -join '   ') -Repair $repairs))
         }
         else {
             $results.Add((New-PrereqResult -Id 'wsl-tools' -Status 'OK' -Detail $detail))

@@ -63,11 +63,15 @@ function Invoke-WslHelper {
         [AllowEmptyCollection()] [string[]] $Argument = @(),
         [ValidateRange(1, 604800)] [int] $TimeoutSeconds = 90,
         # Called with each line of the answer as it arrives, for a request that takes long.
-        [AllowNull()] [scriptblock] $OnLine = $null
+        [AllowNull()] [scriptblock] $OnLine = $null,
+        # Run the request as root inside the distribution. From Windows that needs no
+        # password: whoever may use the Windows account may be root in its distributions.
+        [switch] $AsRoot
     )
 
     $arguments = @()
     if ($Distribution -ne '') { $arguments += @('--distribution', $Distribution) }
+    if ($AsRoot) { $arguments += @('--user', 'root') }
     $arguments += @('--exec', 'sh', '-s')
 
     $call = @{
@@ -165,6 +169,9 @@ function Get-WslToolStatus {
         Answered     = $answered
         TimedOut     = [bool]$probe.TimedOut
         Missing      = $missing
+        # The package manager this tool can install what is missing with; '' when the
+        # distribution has another one.
+        Manager      = (Get-HelperValue $probe 'manager')
         Output       = @($probe.Other)
     }
 }

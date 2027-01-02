@@ -151,4 +151,6 @@ jobs:
           PINNED_SYNC_WSL_TESTS: '1'
           # A tool missing inside the distribution is an error here, not a reason to skip.
           PINNED_SYNC_REQUIRE_LAB: '1'
+          # Lets one test install a package inside the distribution, which it may do here.
+          PINNED_SYNC_WSL_INSTALL_TESTS: '1'
         run: ./build/Invoke-Tests.ps1 -Path tests/Wsl.Tests.ps1

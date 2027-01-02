@@ -48,8 +48,8 @@ there. You can have several.
 - Windows 10 version 2004 or later, or Windows 11, with the OneDrive client syncing the
   folder.
 - Windows PowerShell 5.1, which is included with Windows. PowerShell 7 works too.
-- WSL with a Linux distribution that has `rsync` and the OpenSSH client. If WSL is
-  missing, the tool tells you the command that installs it.
+- WSL with a Linux distribution that has `rsync` and the OpenSSH client. Where something
+  is missing, `pinned-sync fix` offers to install it.
 - A Linux host you can reach over SSH, with `rsync` installed. Its `rrsync` helper, which
   comes with rsync, is what limits the key to one folder; it needs Python 3. So does
   `pinned-sync-verify`, the program that checks the copy there.
@@ -93,6 +93,9 @@ there. You can have several.
    ```
    .\pinned-sync.cmd check
    ```
+
+   Where the check finds something this tool can put right itself, such as rsync missing
+   inside WSL, it says so, and `.\pinned-sync.cmd fix` does it after asking you.
 5. Push. The first line says what a push would do and changes nothing; the second does it:
 
    ```
@@ -118,12 +121,14 @@ is also how you repair a setup after a host was reinstalled.
 | `pinned-sync edit [name]`   | Change a configuration: folder, host, port, account, destination, names to skip |
 | `pinned-sync ssh [name]`    | Set up, repair or test SSH inside WSL for a configuration                 |
 | `pinned-sync check [name]`  | Report whether this computer and the configurations are ready             |
+| `pinned-sync fix [name]`    | Offer to put right what the check found and this tool can do itself       |
 | `pinned-sync push [name]`   | Copy the source folder to the Linux host, and check the result            |
 | `pinned-sync remove [name]` | Remove a configuration and, if you agree, its key                         |
 | `pinned-sync help`          | Show the commands                                                         |
 
 Where a name is left out and there are several configurations, the command asks which
-one. `check` and `push` without a name cover all of them, and ask nothing.
+one. `check`, `fix` and `push` without a name cover all of them. `check` and `push` ask
+nothing.
 
 Settings are changed with these commands. The settings file is written by the tool and is
 not meant to be edited by hand.
@@ -134,6 +139,25 @@ tests the sign-in with an rsync dry run. It reports each item as
 computer's policy or version prevents it) or `SKIPPED` (waiting on an earlier item). Its
 exit code is 0 when ready, 1 when action is needed and 2 when blocked. The other commands
 exit with 0 when they did what was asked and 1 when they did not.
+
+`fix` runs the same check, lists what it could do about the results, and asks once before
+it does any of it. Then it checks again and shows the report, and exits with that
+check's code. What it can do:
+
+- install what is missing inside a Linux distribution: `rsync` and the OpenSSH client.
+  It runs `apt-get` as root inside the distribution, which from Windows needs no
+  password. So this works in Debian, Ubuntu and their relatives; for another
+  distribution the report names the packages and you install them with its own package
+  manager. `pinned-sync ssh` makes the same offer when it finds them missing;
+- install WSL with Ubuntu, where WSL has no Linux distribution yet. It runs
+  `wsl --install -d Ubuntu` in the same window. Windows asks for an administrator's
+  consent and may need a restart, and Ubuntu asks you to make up a Linux user name and
+  password;
+- stop a Linux distribution that does not answer (`wsl --terminate`), so that it starts
+  afresh.
+
+Everything else stays with you, each with its fix in the report: the commands for the
+Linux host, and files that OneDrive has not downloaded.
 
 ## What a push does
 
@@ -460,7 +484,8 @@ it:
   `rsync` package there. Some systems package `rrsync` separately, and some older ones
   keep it outside the search path (for example in `/usr/share/doc/rsync/scripts`), where
   it has to be copied into `/usr/local/bin` and made executable first.
-- **rsync or the SSH tools are missing inside WSL.** On Debian and Ubuntu:
+- **rsync or the SSH tools are missing inside WSL.** Run `.\pinned-sync.cmd fix`, which
+  offers to install them. By hand, on Debian and Ubuntu:
   `sudo apt-get update && sudo apt-get install -y rsync openssh-client`.
 - **Windows refuses to run the script.** Start it through `pinned-sync.cmd`, which allows
   it for that one run. If Group Policy forbids unsigned scripts, `check` reports that as
@@ -489,7 +514,7 @@ $result.Pushed    # $true when the copy is complete and was checked
 - It does not copy empty folders, links, or anything about a file except its content and
   the time of its last change.
 - It does not run by itself yet. Each push is a command you run, or a task you schedule.
-- It does not install WSL or packages for you yet; it tells you the commands.
+- It installs nothing without asking, and inside WSL only with `apt-get`.
 
 ## Roadmap
 
@@ -501,7 +526,9 @@ $result.Pushed    # $true when the copy is complete and was checked
       its SHA-256, and a check of the copy against the list at the end
 - [x] On the Linux host: `pinned-sync-verify`, which checks the copy against the list and
       says when the last push completed (with example units for a timer)
-- [ ] Installing what is missing (WSL, rsync) and a scheduled task on Windows
+- [x] `pinned-sync fix`: installing what is missing (WSL, rsync and the OpenSSH client
+      inside it), after asking
+- [ ] A scheduled task on Windows
 - [ ] A guarded two-way mode, designed on paper first
 
 ## Development

@@ -67,10 +67,24 @@ function Initialize-PinnedSyncSsh {
     }
     if (@($tools.Missing).Count -gt 0) {
         Write-UserLine "Missing inside '$distribution': $(@($tools.Missing) -join ', ')."
-        Write-UserLine "Start '$distribution' and run:  sudo apt-get update && sudo apt-get install -y rsync openssh-client"
-        Write-UserLine '(That is for Debian and Ubuntu; other distributions have their own package manager.)'
-        Write-UserLine $later
-        return $false
+        $installed = $false
+        if ([string](Get-PropertyValue $tools 'Manager' '') -eq 'apt-get') {
+            # This tool can install them itself: from Windows it can be root in there.
+            $repair = New-Repair -Kind 'Packages' -Distribution $distribution -Package (Get-WslPackageName -Tool $tools.Missing)
+            Write-UserLine "This tool can install them: it runs apt-get as root inside '$distribution'."
+            if (Read-UserConfirm -Prompt 'Install them now?' -Default $true) {
+                if (Invoke-Repair -Repair $repair) {
+                    $tools = Get-WslToolStatus -Distribution $distribution
+                    $installed = ($tools.Answered -and @($tools.Missing).Count -eq 0)
+                }
+            }
+        }
+        if (-not $installed) {
+            Write-UserLine "Start '$distribution' and run:  sudo apt-get update && sudo apt-get install -y rsync openssh-client"
+            Write-UserLine '(That is for Debian and Ubuntu; other distributions have their own package manager.)'
+            Write-UserLine $later
+            return $false
+        }
     }
 
     # The key lives in this distribution, so the choice is recorded before the key is made.

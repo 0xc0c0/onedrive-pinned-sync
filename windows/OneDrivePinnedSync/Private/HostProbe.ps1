@@ -378,6 +378,28 @@ function Invoke-Wsl {
     return Invoke-NativeCommand -FilePath 'wsl.exe' -ArgumentList $ArgumentList -Environment @{ WSL_UTF8 = '1' } -InputText $InputText -TimeoutSeconds $TimeoutSeconds -OnOutputLine $OnOutputLine
 }
 
+function Invoke-ConsoleProgram {
+    # Runs a program in this console window and waits for it: the person sees what it
+    # prints and answers what it asks. Returns its exit code, or -1 if it could not be
+    # started.
+    [CmdletBinding()]
+    [OutputType([int])]
+    param(
+        [Parameter(Mandatory = $true)] [string] $FilePath,
+        [AllowEmptyCollection()] [string[]] $ArgumentList = @()
+    )
+
+    try {
+        $arguments = @($ArgumentList | ForEach-Object { ConvertTo-NativeArgument -Argument $_ }) -join ' '
+        $process = Start-Process -FilePath $FilePath -ArgumentList $arguments -NoNewWindow -Wait -PassThru -ErrorAction Stop
+        return [int]$process.ExitCode
+    }
+    catch {
+        Write-Verbose "Could not run ${FilePath}: $($_.Exception.Message)"
+        return -1
+    }
+}
+
 function Set-ClipboardText {
     # Puts text on the Windows clipboard. Returns $false where there is no clipboard.
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Only called after the person has agreed to it.')]

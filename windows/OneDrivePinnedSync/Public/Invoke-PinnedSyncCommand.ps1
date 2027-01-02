@@ -11,12 +11,13 @@ function Invoke-PinnedSyncCommand {
       edit [name]     change a configuration
       ssh [name]      set up, repair or test SSH inside WSL for a configuration
       check [name]    report whether this computer and the configurations are ready
+      fix [name]      offer to put right what the check found and this tool can do itself
       push [name]     copy the source folder to the Linux host, and check the result
       remove [name]   remove a configuration
       help            show the commands
 
     Where a name is left out and there are several configurations, it asks which one;
-    check and push without a name cover all of them.
+    check, fix and push without a name cover all of them.
 
     Everything it has to say is written for the person at the console.
 
@@ -73,6 +74,7 @@ function Invoke-PinnedSyncCommand {
         '  pinned-sync edit [name]     Change a configuration'
         '  pinned-sync ssh [name]      Set up, repair or test SSH inside WSL for a configuration'
         '  pinned-sync check [name]    Report whether this computer and the configurations are ready'
+        '  pinned-sync fix [name]      Offer to put right what the check found and this tool can do itself'
         '  pinned-sync push [name]     Copy the source folder to the Linux host, and check the result'
         '  pinned-sync remove [name]   Remove a configuration'
         '  pinned-sync help            Show this text'
@@ -179,12 +181,23 @@ function Invoke-PinnedSyncCommand {
                 }
                 else {
                     foreach ($line in @(Format-PinnedSyncReport -Result $results -Redact:$Redact)) { Write-UserLine $line }
+                    $repairs = @(Get-PendingRepair -Result $results)
+                    if ($repairs.Count -gt 0) {
+                        $again = 'pinned-sync fix'
+                        if ($Name) { $again = "pinned-sync fix $Name" }
+                        Write-UserLine ''
+                        Write-UserLine "This tool can put $(Format-Count $repairs.Count 'thing') right itself, if you agree. Run:  $again"
+                    }
                 }
 
-                $statuses = @($results | ForEach-Object { [string]$_.Status })
-                if ($statuses -contains 'Blocked') { return 2 }
-                if ($statuses -contains 'ActionNeeded') { return 1 }
-                return 0
+                return (Get-PrereqExitCode -Result $results)
+            }
+
+            'fix' {
+                $arguments = @{}
+                if ($ConfigPath) { $arguments['ConfigPath'] = $ConfigPath }
+                if ($Name) { $arguments['Name'] = $Name }
+                return (Repair-PinnedSyncPrerequisite @arguments)
             }
 
             default {

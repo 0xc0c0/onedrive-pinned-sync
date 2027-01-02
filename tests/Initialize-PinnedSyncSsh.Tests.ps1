@@ -18,6 +18,9 @@ Describe 'Initialize-PinnedSyncSsh' {
         # What the Linux distribution would answer. Each test changes what it is about.
         $script:Distributions = @([pscustomobject]@{ Name = 'Ubuntu'; IsDefault = $true })
         $script:Tools = @('rsync', 'ssh', 'ssh-keygen', 'ssh-keyscan')
+        # The package manager the distribution reports; '' for one this tool cannot use.
+        $script:Manager = ''
+        $script:InstallCode = '0'
         $script:ProbeResult = $null
         $script:KeyCreated = 'yes'
         $script:Scan = New-HelperResult -Value @{ hostkey = 'ED25519 SHA256:examplefingerprintexamplefingerprintexample'; known = 'none'; accepted = 'none' }
@@ -36,11 +39,19 @@ Describe 'Initialize-PinnedSyncSsh' {
         }
         Mock -ModuleName OneDrivePinnedSync -CommandName Invoke-WslHelper -MockWith {
             # A parameter that was not passed arrives as $null inside a mock.
-            $script:HelperCalls.Add((@($Distribution, $Verb) + @($Argument | Where-Object { $_ })) -join ' ')
+            $call = (@($Distribution, $Verb) + @($Argument | Where-Object { $_ })) -join ' '
+            if ($AsRoot) { $call += ' (as root)' }
+            $script:HelperCalls.Add($call)
             switch ($Verb) {
                 'probe' {
                     if ($null -ne $script:ProbeResult) { return $script:ProbeResult }
-                    return (New-HelperResult -Value @{ tool = $script:Tools; probe = 'complete' })
+                    $value = @{ tool = $script:Tools; probe = 'complete' }
+                    if ($script:Manager -ne '') { $value['manager'] = $script:Manager }
+                    return (New-HelperResult -Value $value)
+                }
+                'install' {
+                    if ($script:InstallCode -eq '0') { $script:Tools = @('rsync', 'ssh', 'ssh-keygen', 'ssh-keyscan') }
+                    return (New-HelperResult -Value @{ refreshed = '0'; note = @('E: Unable to locate package rsync'); installed = $script:InstallCode })
                 }
                 'key' { return (New-HelperResult -Value @{ created = $script:KeyCreated; public = $script:PublicKey; fingerprint = 'SHA256:keyfingerprintkeyfingerprintkeyfingerprint' }) }
                 'scan' { return $script:Scan }
@@ -259,6 +270,46 @@ Describe 'Initialize-PinnedSyncSsh' {
         Initialize-PinnedSyncSsh -Name 'team' -ConfigPath $script:ConfigPath | Should -BeFalse
         Get-ShownText | Should -BeLike "*Missing inside 'Ubuntu': rsync.*apt-get install -y rsync openssh-client*"
         $script:HelperCalls | Should -Be @('Ubuntu probe')
+        (Read-SavedFile).Configurations[0].WslDistribution | Should -Be ''
+        # Nothing was offered: this distribution has no apt-get for the tool to use.
+        $script:Asked.Count | Should -Be 0
+    }
+
+    It 'offers to install the tools that are missing, does it as root after a yes, and carries on' {
+        $script:Tools = @('ssh-keyscan')
+        $script:Manager = 'apt-get'
+        # install them: Enter; identity is the same: y; clipboard: Enter; commands have run: Enter
+        Use-ScriptedConsole -Answer '', 'y', '', ''
+        Initialize-PinnedSyncSsh -Name 'team' -ConfigPath $script:ConfigPath | Should -BeTrue
+
+        $script:Asked[0] | Should -Be 'Install them now? [Y/n]'
+        @($script:HelperCalls | Select-Object -First 4) | Should -Be @(
+            'Ubuntu probe'
+            'Ubuntu install rsync openssh-client (as root)'
+            'Ubuntu probe'
+            'Ubuntu key team'
+        )
+        Get-ShownText | Should -BeLike "*Missing inside 'Ubuntu': rsync, ssh, ssh-keygen.*This tool can install them: it runs apt-get as root inside 'Ubuntu'.*Installed.*Step 2 of 4*"
+        (Read-SavedFile).Configurations[0].WslDistribution | Should -Be 'Ubuntu'
+    }
+
+    It 'installs nothing after a no, and says how to do it by hand' {
+        $script:Tools = @('ssh', 'ssh-keygen', 'ssh-keyscan')
+        $script:Manager = 'apt-get'
+        Use-ScriptedConsole -Answer 'n'
+        Initialize-PinnedSyncSsh -Name 'team' -ConfigPath $script:ConfigPath | Should -BeFalse
+        $script:HelperCalls | Should -Be @('Ubuntu probe')
+        Get-ShownText | Should -BeLike '*sudo apt-get update && sudo apt-get install -y rsync openssh-client*pinned-sync ssh team*'
+    }
+
+    It 'stops, saying how to do it by hand, when installing did not work' {
+        $script:Tools = @('ssh', 'ssh-keygen', 'ssh-keyscan')
+        $script:Manager = 'apt-get'
+        $script:InstallCode = '100'
+        Use-ScriptedConsole -Answer 'y'
+        Initialize-PinnedSyncSsh -Name 'team' -ConfigPath $script:ConfigPath | Should -BeFalse
+        $script:HelperCalls | Should -Be @('Ubuntu probe', 'Ubuntu install rsync (as root)')
+        Get-ShownText | Should -BeLike '*That did not work:*E: Unable to locate package rsync*sudo apt-get update*'
         (Read-SavedFile).Configurations[0].WslDistribution | Should -Be ''
     }
 

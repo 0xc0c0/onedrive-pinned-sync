@@ -91,7 +91,8 @@ A test of a new way for a push to go wrong should do the same.
 for. It creates two folders under `~/.config/onedrive-pinned-sync` and one under `/tmp`,
 and starts an SSH server there as your account in the distribution, on a port of
 localhost; it stops the server and removes the folders again. The top of the file says
-exactly what it touches.
+exactly what it touches. One test has the tool install a package in the distribution;
+it runs only with `PINNED_SYNC_WSL_INSTALL_TESTS=1` as well, which CI sets.
 
 ## How it is put together
 
@@ -141,6 +142,8 @@ exactly what it touches.
   already. Add a request there rather than building a command line in PowerShell.
 - `check` is read-only, and that includes the Linux distribution and the Linux host. Code
   that changes something belongs in a setup command that says what it is about to do.
+  Where the tool could put a finding right itself, the check attaches a repair to its
+  result (`New-Repair`); only `fix` and the setup commands carry one out, after a yes.
 - Connect to the Linux host as little as possible. SSH servers count connections that end
   without a sign-in, or with a refused one, and turn a computer away for a while after
   several (OpenSSH 9.8 and later do this out of the box). A check of a working

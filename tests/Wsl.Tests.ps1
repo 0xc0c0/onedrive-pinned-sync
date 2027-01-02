@@ -27,9 +27,14 @@
 # destination are read with sha256sum and compared with what Get-FileHash says of the
 # source, the list the push left there is put to sha256sum --check, and
 # linux/pinned-sync-verify is run on the folder.
+#
+# One test changes what the distribution has installed: it has this tool install OpenVPN
+# there, with apt-get, as root. It runs only where PINNED_SYNC_WSL_INSTALL_TESTS is 1 as
+# well, as in CI.
 
 BeforeDiscovery {
     $script:Enabled = ($env:PINNED_SYNC_WSL_TESTS -eq '1')
+    $script:MayInstall = ($script:Enabled -and $env:PINNED_SYNC_WSL_INSTALL_TESTS -eq '1')
 }
 
 BeforeAll {
@@ -153,6 +158,34 @@ Describe 'Calls into a Linux distribution in WSL' -Skip:(-not $script:Enabled) {
         $status['remote-host'] | Should -Be 'ActionNeeded' -Because $report
         $status['ssh-setup'] | Should -Be 'ActionNeeded' -Because $report
         $status['ssh-login'] | Should -Be 'Skipped' -Because $report
+    }
+
+    It 'is root inside the distribution when it asks to be, without a password' {
+        $run = InModuleScope OneDrivePinnedSync -Parameters @{ Distribution = $script:Distribution } {
+            # A package that is not one of the tool's own is refused before anything else,
+            # so nothing is installed: what matters is who the request ran as.
+            Invoke-WslHelper -Distribution $Distribution -AsRoot -Verb 'install' -Argument @('rsync', 'not-one-of-ours') -TimeoutSeconds 120
+        }
+        $run.ExitCode | Should -Be 64 -Because (Get-Said $run)
+        $who = InModuleScope OneDrivePinnedSync -Parameters @{ Distribution = $script:Distribution } {
+            Invoke-Wsl -ArgumentList @('--distribution', $Distribution, '--user', 'root', '--exec', 'id', '-u') -TimeoutSeconds 60
+        }
+        $who.ExitCode | Should -Be 0 -Because ($who.Output -join ' | ')
+        @($who.Output)[0] | Should -Be '0'
+    }
+
+    It 'installs a package that is missing, with apt-get, as root inside the distribution' -Skip:(-not $script:MayInstall) {
+        $result = InModuleScope OneDrivePinnedSync -Parameters @{ Distribution = $script:Distribution } {
+            Mock -CommandName Write-UserLine -MockWith { }
+            Install-WslPackage -Distribution $Distribution -Package @('openvpn')
+        }
+        $result.Ok | Should -BeTrue -Because (@($result.Problem) -join ' | ')
+
+        $found = InModuleScope OneDrivePinnedSync -Parameters @{ Distribution = $script:Distribution } {
+            Invoke-Wsl -ArgumentList @('--distribution', $Distribution, '--user', 'root', '--exec', 'sh', '-c', 'command -v openvpn') -TimeoutSeconds 60
+        }
+        $found.ExitCode | Should -Be 0 -Because ($found.Output -join ' | ')
+        @($found.Output)[0] | Should -BeLike '*/openvpn'
     }
 
     It 'runs the check from the starter script, in a console of its own' {

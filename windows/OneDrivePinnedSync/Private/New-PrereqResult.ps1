@@ -11,7 +11,9 @@ function New-PrereqResult {
         # Values in Detail or Fix that identify this computer or its owner (paths, host names).
         [AllowNull()] [AllowEmptyCollection()] [string[]] $Sensitive,
         # The configuration the check is about; empty for a check of the computer itself.
-        [AllowEmptyString()] [string] $Configuration = ''
+        [AllowEmptyString()] [string] $Configuration = '',
+        # What this tool could do about it itself, if the person agrees (see New-Repair).
+        [AllowNull()] [AllowEmptyCollection()] [object[]] $Repair
     )
 
     if (-not $script:PrereqCatalog.Contains($Id)) {
@@ -26,5 +28,6 @@ function New-PrereqResult {
         Detail        = @($Detail | Where-Object { $_ })
         Fix           = $Fix
         Sensitive     = @($Sensitive | Where-Object { $_ })
+        Repair        = @($Repair | Where-Object { $null -ne $_ })
     }
 }

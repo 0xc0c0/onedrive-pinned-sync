@@ -10,20 +10,21 @@ check that everything is ready, and push.
   pinned-sync edit [name]     Change a configuration
   pinned-sync ssh [name]      Set up, repair or test SSH inside WSL for a configuration
   pinned-sync check [name]    Report whether this computer and the configurations are ready
+  pinned-sync fix [name]      Offer to put right what the check found and this tool can do itself
   pinned-sync push [name]     Copy the source folder to the Linux host, and check the result
   pinned-sync remove [name]   Remove a configuration
   pinned-sync help            Show the commands
 
 Settings are changed with these commands, not by editing the settings file. The commands
-that change settings ask questions, so run them in a console window. check and push ask
-nothing.
+that change settings ask questions, so run them in a console window; so does fix, before
+it changes anything. check and push ask nothing.
 
 .PARAMETER Command
-add, list, edit, ssh, check, push, remove or help.
+add, list, edit, ssh, check, fix, push, remove or help.
 
 .PARAMETER Name
 The configuration the command is about. Where it is left out and there are several, the
-command asks which one; check and push without a name cover all of them.
+command asks which one; check, fix and push without a name cover all of them.
 
 .PARAMETER ConfigPath
 The settings file. Defaults to %APPDATA%\onedrive-pinned-sync\config.json.
