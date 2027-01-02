@@ -5,7 +5,9 @@
 # its values (set -- <request> <values>), and reads the lines that start with @@ as
 # name=value results. Nothing but that fixed command crosses wsl.exe's command line.
 # (Before the "set" line comes one that does nothing, ": 2>/dev/null". It takes the blow
-# if Windows put a byte order mark at the very start of what it sent.)
+# if Windows put a byte order mark at the very start of what it sent.) After the "set"
+# line there can be lines that set PINNED_SYNC_ values, which are described where they
+# are used.
 #
 # The script keeps one folder per configuration under ~/.config/onedrive-pinned-sync,
 # holding that configuration's SSH key and the accepted identity of its Linux host. It
@@ -32,8 +34,9 @@
 #                                                      destination the ones this computer expects
 #   mark    NAME HOST PORT USER RUN                    record at the destination that a push has started
 #   delete  NAME HOST PORT USER RUN LIMIT real|dry     delete the files named in RUN/gone.rules, and no others
-#   send    NAME HOST PORT USER RUN SOURCE files|content|again real|dry
-#                                                      copy the files named in RUN/files.list (or again.list)
+#   send    NAME HOST PORT USER RUN SOURCE files|content|again|fresh real|dry
+#                                                      copy the files named in RUN/files.list (or again.list,
+#                                                      or fresh.list)
 #   audit   NAME HOST PORT USER RUN SOURCE quick|content
 #                                                      dry run: what rsync makes of every file in the list
 #   extras  NAME HOST PORT USER RUN SOURCE             dry run: what is at the destination and not in the source
@@ -49,6 +52,21 @@
 # connection at all, and fetching a host's identity normally makes one.
 
 set -u
+
+# Set to 1 by a Windows side that keeps its end of standard input open for as long as it
+# is there. rsync is then ended as soon as that end closes: when the tool is stopped with
+# Ctrl+C, when its window is closed, or when a scheduled run is ended. Without this,
+# rsync would carry on inside the Linux distribution with nobody reading what it says.
+GUARD=${PINNED_SYNC_GUARD:-}
+
+# The number of the form of setup on the Linux host that this version of the tool makes;
+# empty when the Windows side gave none. The setup commands leave the same number in the
+# destination folder, in .pinned-sync/host, so a dry run can tell whether the commands
+# that were run there are the current ones.
+HOST_SETUP=${PINNED_SYNC_HOST_SETUP:-}
+case "$HOST_SETUP" in
+    *[!0-9]*) HOST_SETUP='' ;;
+esac
 
 say() {
     printf '@@%s=%s\n' "$1" "$2"
@@ -129,11 +147,17 @@ make_folder() {
 }
 
 # A small folder that is offered to the Linux host in a dry run when the sign-in is
-# tested. Its one file holds the configuration's name, as the marker file in a prepared
-# destination folder does. It is kept, so that a test of the sign-in has nothing to write.
+# tested. One file holds the configuration's name, as the marker file in a prepared
+# destination folder does; the other holds the number of the setup the host should have.
+# It is kept, so that a test of the sign-in has nothing to write.
 make_probe() {
     mkdir -p "$DIR/probe/.pinned-sync" || fail "Could not create $DIR/probe"
     printf '%s\n' "$NAME" > "$DIR/probe/.pinned-sync/target" || fail "Could not write into $DIR/probe"
+    if [ -n "$HOST_SETUP" ]; then
+        printf '%s\n' "$HOST_SETUP" > "$DIR/probe/.pinned-sync/host" || fail "Could not write into $DIR/probe"
+    else
+        rm -f "$DIR/probe/.pinned-sync/host"
+    fi
 }
 
 # Makes one connection that stops before any sign-in, and keeps what ssh said in ANSWER.
@@ -298,8 +322,16 @@ do_trust() {
 #   hostkey       the host's identity is not the one accepted during setup
 #   unreachable   no connection
 #   failed        anything else; detail lines say what
+#
+# And, when LOGIN is ok, SETUP to one of:
+#   current       the commands that were run on the Linux host are the ones this version
+#                 of the tool shows
+#   old           they are earlier ones, or the host has no record of which they were
+#   unknown       it cannot be told from here yet (the folder for the dry run was made
+#                 by an earlier version of this tool; "pinned-sync ssh" renews it)
 try_login() {
     LOGIN=failed
+    SETUP=unknown
     ssh_options
 
     # An ordinary command must be refused: the key is meant to do nothing but rsync. The
@@ -337,6 +369,12 @@ try_login() {
             LOGIN=marker
         else
             LOGIN=ok
+            if [ -n "$HOST_SETUP" ] && [ "$(cat "$DIR/probe/.pinned-sync/host" 2>/dev/null)" = "$HOST_SETUP" ]; then
+                SETUP=current
+                if printf '%s\n' "$said" | grep -q '^item=\.pinned-sync/host$'; then
+                    SETUP=old
+                fi
+            fi
         fi
     fi
 }
@@ -347,6 +385,7 @@ do_login() {
     make_probe
     try_login
     say login "$LOGIN"
+    say hostsetup "$SETUP"
 }
 
 do_inspect() {
@@ -378,6 +417,7 @@ do_inspect() {
         else
             say reach yes
             say login "$LOGIN"
+            say hostsetup "$SETUP"
         fi
     else
         if knock; then
@@ -489,12 +529,32 @@ need_file() {
 # LC_ALL=C makes rsync write every byte of a file name that is not plain ASCII as \#ooo.
 # So a name can never break a line or pass for a line of ours, and the Windows side can
 # turn it back into exactly the name it was.
+#
+# Where the Windows side stands guard (see GUARD above), rsync runs beside a small loop
+# that reads what is left of standard input, which is nothing until it closes. Then rsync
+# is asked to stop. It closes its connection properly, so that the Linux host is not left
+# waiting, and with --partial the host keeps what it had received of a file.
 run_rsync() {
     result=$1
     shift
     {
-        LC_ALL=C rsync --outbuf=L "$@" 2>&1
-        printf '@@%s=%s\n' "$result" "$?"
+        if [ "$GUARD" = 1 ]; then
+            LC_ALL=C rsync --outbuf=L "$@" 2>&1 3<&- &
+            job=$!
+            (
+                while IFS= read -r line <&3; do :; done
+                kill -TERM "$job" 2>/dev/null
+            ) >/dev/null 2>&1 &
+            watch=$!
+            wait "$job"
+            code=$?
+            kill "$watch" 2>/dev/null
+            wait "$watch" 2>/dev/null
+        else
+            LC_ALL=C rsync --outbuf=L "$@" 2>&1
+            code=$?
+        fi
+        printf '@@%s=%s\n' "$result" "$code"
     } | while IFS= read -r line; do
         case "$line" in
             '@@item='* | '@@extra='* | '@@proof='* | "@@$result="*) printf '%s\n' "$line" ;;
@@ -562,13 +622,21 @@ do_delete() {
 # computers read every file. "again" is for the files in again.list, of which the copy may
 # hold another version of the very same size: -I makes rsync send them regardless.
 #
+# "fresh" is for the files in fresh.list: the ones the copy did not hold after the last
+# push that completed. If sending one of them is cut off, the Linux host keeps what it
+# had received, under the file's own name (--partial), and the next push sends only the
+# rest. That is not done for a file that replaces an older version: the older version
+# stays whole until the new one is.
+#
 # (--timeout is how long rsync puts up with a connection on which nothing moves. While a
 # computer reads a large file to compare its content, nothing does, so that gets longer.)
 do_send() {
     which=$1
     mode=$2
     list=files
-    [ "$which" != again ] || list=again
+    case "$which" in
+        again | fresh) list=$which ;;
+    esac
     quiet=180
     [ "$which" != content ] || quiet=3600
     need_file "$RUN/$list.list"
@@ -577,6 +645,7 @@ do_send() {
     case "$which" in
         again) set -- -I "$@" ;;
         content) set -- -c "$@" ;;
+        fresh) set -- --partial "$@" ;;
     esac
     if [ "$mode" = real ]; then
         set -- --temp-dir=.pinned-sync/tmp "$@"
@@ -706,7 +775,7 @@ main() {
         send)
             [ $# -eq 8 ] || fail 'send needs a configuration name, a host, a port, an account, a working folder, a source folder, a list and a mode.' 64
             case "$7" in
-                files | content | again) ;;
+                files | content | again | fresh) ;;
                 *) fail "This list cannot be used: $7" 64 ;;
             esac
             case "$8" in
@@ -739,6 +808,8 @@ main() {
     esac
 }
 
-# The commands above must not read the rest of this file when it arrives on standard input.
-main "$@" </dev/null
-exit "$?"
+# The commands above must not read this file when it arrives on standard input, so they
+# get none. What standard input was is kept as number 3, for the guard in run_rsync. The
+# two commands are on one line so that the shell has read all of this file before it
+# runs the first of them, and nothing is left in the pipe for that guard to mistake.
+main "$@" 3<&0 </dev/null; exit "$?"

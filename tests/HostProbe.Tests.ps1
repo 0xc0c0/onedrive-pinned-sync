@@ -47,14 +47,20 @@ switch ($Mode) {
     'lines' { foreach ($number in 1..[int]$args[0]) { [Console]::Out.WriteLine("line $number") } ; exit 4 }
     'slow' { [Console]::Out.WriteLine('first'); Start-Sleep -Seconds 2; [Console]::Out.WriteLine('second'); exit 0 }
     'chatty' { [Console]::Out.WriteLine('before'); Start-Sleep -Seconds 60; exit 0 }
+    'until-closed' {
+        [Console]::Out.WriteLine('started')
+        while ($null -ne [Console]::In.ReadLine()) { }
+        [Console]::Out.WriteLine('closed')
+        exit 0
+    }
 }
 '@
 
         function Invoke-Helper {
-            param([string[]] $HelperArguments, [hashtable] $Environment = @{}, [int] $TimeoutSeconds = 60, [string] $InputText = '', [scriptblock] $OnOutputLine = $null)
+            param([string[]] $HelperArguments, [hashtable] $Environment = @{}, [int] $TimeoutSeconds = 60, [string] $InputText = '', [scriptblock] $OnOutputLine = $null, [switch] $HoldInput)
             $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script:Helper) + $HelperArguments
-            InModuleScope OneDrivePinnedSync -Parameters @{ Shell = $script:Shell; Arguments = $arguments; Environment = $Environment; Timeout = $TimeoutSeconds; InputText = $InputText; OnOutputLine = $OnOutputLine } {
-                Invoke-NativeCommand -FilePath $Shell -ArgumentList $Arguments -Environment $Environment -InputText $InputText -TimeoutSeconds $Timeout -OnOutputLine $OnOutputLine
+            InModuleScope OneDrivePinnedSync -Parameters @{ Shell = $script:Shell; Arguments = $arguments; Environment = $Environment; Timeout = $TimeoutSeconds; InputText = $InputText; OnOutputLine = $OnOutputLine; HoldInput = [bool]$HoldInput } {
+                Invoke-NativeCommand -FilePath $Shell -ArgumentList $Arguments -Environment $Environment -InputText $InputText -TimeoutSeconds $Timeout -OnOutputLine $OnOutputLine -HoldInput:$HoldInput
             }
         }
     }
@@ -205,6 +211,36 @@ switch ($Mode) {
             $result.ExitCode | Should -Be 0
         }
     }
+
+    Context 'when it holds the input open' {
+        It 'closes the input once it has been sent, when it does not hold it' {
+            $result = Invoke-Helper -HelperArguments @('until-closed') -InputText "a line`n" -TimeoutSeconds 30
+            $result.TimedOut | Should -BeFalse
+            $result.Output | Should -Be @('started', 'closed')
+        }
+
+        It 'hands the program its input at once, without closing it' {
+            $result = Invoke-Helper -HelperArguments @('input') -InputText "first line`n" -HoldInput -TimeoutSeconds 30
+            $result.TimedOut | Should -BeFalse
+            $result.ExitCode | Should -Be 0
+            $result.Output | Should -Be @('read=[first line]')
+        }
+
+        It 'keeps the input open for as long as the program runs' {
+            # The program waits for its input to close, which does not happen while it is
+            # being waited for: so it is the time limit that ends it.
+            $result = Invoke-Helper -HelperArguments @('until-closed') -InputText "a line`n" -HoldInput -TimeoutSeconds 4
+            $result.TimedOut | Should -BeTrue
+            $result.Output | Should -Contain 'started'
+            $result.Output | Should -Not -Contain 'closed'
+        }
+
+        It 'holds an input that has nothing in it, too' {
+            $result = Invoke-Helper -HelperArguments @('until-closed') -HoldInput -TimeoutSeconds 4
+            $result.TimedOut | Should -BeTrue
+            $result.Output | Should -Not -Contain 'closed'
+        }
+    }
 }
 
 Describe 'Invoke-WslHelper' {
@@ -241,7 +277,11 @@ Describe 'Invoke-WslHelper' {
         # The first line is the one a byte order mark may get stuck to (see Get-WslHelperInput).
         $lines[0] | Should -BeExactly ': 2>/dev/null'
         $lines[1] | Should -BeExactly "set -- 'inspect' 'team' 'linux-host.example.org' '22' 'you' 'C:\Users\you\Contoso\Team Site - Documents'"
-        $lines[2] | Should -BeExactly '#!/bin/sh'
+        # Then what the script is told besides: that this side keeps its end of the
+        # input open, and which form of the setup on the Linux host it expects.
+        $lines[2] | Should -BeExactly "PINNED_SYNC_GUARD='1'"
+        $lines[3] | Should -BeExactly "PINNED_SYNC_HOST_SETUP='2'"
+        $lines[4] | Should -BeExactly '#!/bin/sh'
         $script:Sent.InputText | Should -Not -Match "`r"
         $script:Sent.InputText.TrimEnd("`n") | Should -BeLike '*exit "$?"'
     }

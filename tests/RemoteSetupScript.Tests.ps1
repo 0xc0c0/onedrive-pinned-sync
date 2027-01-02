@@ -101,7 +101,10 @@ Describe 'The commands for the Linux host, run there' -Skip:($script:LabProblem 
         [System.IO.File]::WriteAllText($script:Rrsync, "#!$($script:PlainTools)/sh`nexit 0`n")
         (Invoke-Lab -FilePath 'chmod' -ArgumentList @('+x', $script:Rrsync)).ExitCode | Should -Be 0
         $script:HostPath = $script:RrsyncFolder + ':' + $script:PlainTools
-        $script:Line = 'command="{0} -wo {1}/pinned-sync/team",restrict {2}' -f $script:Rrsync, $script:HostHome, $script:Key
+        # What the key may run: the script the commands install, with the configuration,
+        # its folder, rrsync, and a word made of a stretch of the key.
+        $script:Receive = "$($script:HostHome)/.local/share/onedrive-pinned-sync/receive"
+        $script:Line = 'command="/bin/sh {0} team {1}/pinned-sync/team {2} pinned-sync-key-examplekeyexamplekey",restrict {3}' -f $script:Receive, $script:HostHome, $script:Rrsync, $script:Key
     }
 
     BeforeEach {
@@ -121,6 +124,25 @@ Describe 'The commands for the Linux host, run there' -Skip:($script:LabProblem 
         $destination = Join-Path -Path (Join-Path -Path $script:HostHome -ChildPath 'pinned-sync') -ChildPath 'team'
         Get-LabFileMode -Path $destination | Should -Be '700'
         Get-Content -LiteralPath (Join-Path -Path (Join-Path -Path $destination -ChildPath '.pinned-sync') -ChildPath 'target') | Should -Be 'team'
+        # And which form of these commands was run, for a later check to find.
+        $expected = InModuleScope OneDrivePinnedSync { [string]$script:HostSetupVersion }
+        Get-Content -LiteralPath (Join-Path -Path (Join-Path -Path $destination -ChildPath '.pinned-sync') -ChildPath 'host') | Should -Be $expected
+    }
+
+    It 'put the script the key runs where the key cannot write, exactly as this tool holds it' {
+        (Invoke-Commands -Text (Get-Commands)).ExitCode | Should -Be 0
+        $expected = InModuleScope OneDrivePinnedSync { Get-ReceiveScriptText }
+        [System.IO.File]::ReadAllText($script:Receive) | Should -BeExactly ($expected + "`n")
+        Get-LabFileMode -Path $script:Receive | Should -Be '600'
+        Get-LabFileMode -Path (Split-Path -Parent $script:Receive) | Should -Be '700'
+        @(Get-ChildItem -LiteralPath (Split-Path -Parent $script:Receive) -Force | ForEach-Object { $_.Name }) | Should -Be @('receive')
+    }
+
+    It 'renew that script when they are run again' {
+        (Invoke-Commands -Text (Get-Commands)).ExitCode | Should -Be 0
+        [System.IO.File]::WriteAllText($script:Receive, "an earlier form of it`n")
+        (Invoke-Commands -Text (Get-Commands)).ExitCode | Should -Be 0
+        [System.IO.File]::ReadAllText($script:Receive) | Should -BeLike '# onedrive-pinned-sync: what a push key may run on this Linux host.*'
     }
 
     It 'leave nothing behind beside the list of keys' {
@@ -169,7 +191,7 @@ Describe 'The commands for the Linux host, run there' -Skip:($script:LabProblem 
         (Invoke-Commands -Text (Get-Commands)).ExitCode | Should -Be 0
         $list = @(Get-KeyList)
         $list.Count | Should -Be 2
-        $list[0] | Should -BeLike '*pinned-sync/notes",restrict * onedrive-pinned-sync:notes'
+        $list[0] | Should -BeLike '*/receive notes */pinned-sync/notes * pinned-sync-key-anotherkeyanotherkey",restrict * onedrive-pinned-sync:notes'
         $list[1] | Should -Be $script:Line
     }
 
@@ -177,7 +199,7 @@ Describe 'The commands for the Linux host, run there' -Skip:($script:LabProblem 
         $destination = Join-Path -Path $script:Lab -ChildPath 'srv-copies'
         $run = Invoke-Commands -Text (Get-Commands -RemotePath $destination)
         $run.ExitCode | Should -Be 0 -Because ($run.Output -join ' | ')
-        Get-KeyList | Should -Be @('command="{0} -wo {1}",restrict {2}' -f $script:Rrsync, $destination, $script:Key)
+        Get-KeyList | Should -Be @('command="/bin/sh {0} team {1} {2} pinned-sync-key-examplekeyexamplekey",restrict {3}' -f $script:Receive, $destination, $script:Rrsync, $script:Key)
         Test-Path -LiteralPath (Join-Path -Path (Join-Path -Path $destination -ChildPath '.pinned-sync') -ChildPath 'target') | Should -BeTrue
     }
 

@@ -32,6 +32,7 @@ jobs:
           .githooks/commit-msg
           tests/check-hygiene.test.sh
           windows/OneDrivePinnedSync/Resources/pinned-sync-wsl.sh
+          windows/OneDrivePinnedSync/Resources/pinned-sync-receive.sh
 
       - name: Hygiene check tests
         run: sh tests/check-hygiene.test.sh

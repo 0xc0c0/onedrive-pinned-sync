@@ -473,6 +473,7 @@ Describe 'The helper script and the push, at the destination' -Skip:($script:Ser
         Get-LabValue $run 'rsync' | Should -Be '0'
         @(Get-Reported $run | Where-Object { $_ -like 'Deleted*' -and $_ -notlike '*ours' -and $_ -notlike '*deep' } | Sort-Object) | Should -Be @('Deleted ours/a.txt', 'Deleted ours/b.txt', 'Deleted ours/deep/c.txt', 'Deleted shared/ours.txt')
         Get-LabTree -Path $script:Destination | Should -Be @(
+            ".pinned-sync/host`t$((Get-FileHash -LiteralPath (Join-Path -Path $script:Destination -ChildPath '.pinned-sync/host') -Algorithm SHA256).Hash.ToLowerInvariant())"
             ".pinned-sync/manifest`t$((Get-FileHash -LiteralPath (Join-Path -Path $script:Destination -ChildPath '.pinned-sync/manifest') -Algorithm SHA256).Hash.ToLowerInvariant())"
             ".pinned-sync/target`t$((Get-FileHash -LiteralPath (Join-Path -Path $script:Destination -ChildPath '.pinned-sync/target') -Algorithm SHA256).Hash.ToLowerInvariant())"
             "not ours.txt`t$((Get-FileHash -LiteralPath (Join-Path -Path $script:Destination -ChildPath 'not ours.txt') -Algorithm SHA256).Hash.ToLowerInvariant())"

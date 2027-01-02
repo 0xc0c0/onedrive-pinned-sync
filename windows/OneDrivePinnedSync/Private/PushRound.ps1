@@ -8,8 +8,10 @@
 #      the copy. Files that are in the record and not in the list are to be deleted; a
 #      push that would delete most of the copy stops and asks.
 #   4. The destination is asked whether it is the folder prepared for this configuration.
+#      If another session has the folder there, the push waits for it for a while.
 #   5. From here on the copy changes. The destination is marked "a push is under way",
-#      the files to delete are deleted, and the files in the list are copied.
+#      the files to delete are deleted, and the files in the list are copied. If the
+#      connection does not hold while copying, that is tried again, twice.
 #   6. The source is listed again. If it is not what the list says any more, the attempt
 #      is void and is made again.
 #   7. The destination is asked about every file in the list, and for what it holds
@@ -236,6 +238,16 @@ function Invoke-PushRound {
     if ($sameSize.Count -gt 0) {
         Write-TextFile -Path (Join-Path -Path $run -ChildPath 'again.list') -Text (ConvertTo-FileListText -Path $sameSize)
     }
+    # Files the copy did not hold after the last push that completed. If sending one of
+    # them is cut off, the Linux host keeps the part that arrived, and the next push sends
+    # the rest. A file that replaces an older version is not treated so: the older version
+    # stays whole until the new one has arrived.
+    $had = New-Object -TypeName 'System.Collections.Generic.HashSet[string]' -ArgumentList ([System.StringComparer]::Ordinal)
+    foreach ($item in $previous) { [void]$had.Add([string]$item.Path) }
+    $fresh = [string[]]@($paths | Where-Object { -not $had.Contains($_) })
+    if ($fresh.Count -gt 0) {
+        Write-TextFile -Path (Join-Path -Path $run -ChildPath 'fresh.list') -Text (ConvertTo-FileListText -Path $fresh)
+    }
     $deletionLimit = 0
     if ($gone.Count -gt 0) {
         $rules = ConvertTo-DeletionRuleText -GonePath $gone
@@ -250,10 +262,31 @@ function Invoke-PushRound {
     $lastList = ''
     if ($known) { $lastList = ConvertTo-ManifestText -Entry $previous }
     Write-TextFile -Path (Get-RunFilePath $run 'check' 'manifest') -Text $lastList
+    # And the number that the setup commands of this version leave there.
+    Write-TextFile -Path (Get-RunFilePath $run 'check' 'host') -Text ([string]$script:HostSetupVersion + "`n")
 
     # --- 4. Is this the destination? ----------------------------------------------------
     Write-UserLine 'Connecting to the Linux host...'
     $step = Invoke-PushStep -Context $context -Verb 'compare' -TimeoutSeconds 300
+    if (-not $step.Ok -and $step.Busy) {
+        $minutes = [int][Math]::Ceiling(($script:BusyRetryCount * $script:BusyRetrySeconds) / 60.0)
+        Write-UserLine '  The Linux host says that another session has the destination folder: a push that was cut off'
+        Write-UserLine '  and that the host has not given up on yet, or a push from another computer.'
+        Write-UserLine "  Waiting for it to let go: trying again every $($script:BusyRetrySeconds) seconds, for up to $(Format-Count $minutes 'minute')..."
+        for ($try = 0; $try -lt $script:BusyRetryCount -and -not $step.Ok -and $step.Busy; $try++) {
+            Wait-Seconds -Seconds $script:BusyRetrySeconds
+            $step = Invoke-PushStep -Context $context -Verb 'compare' -TimeoutSeconds 300
+        }
+        if ($step.Ok) { Write-UserLine '  The folder is free again.' }
+        elseif ($step.Busy) {
+            Write-UserLine '  It has not let go. The Linux host gives up on a push that was cut off when it notices that'
+            Write-UserLine '  the connection is gone, which can take a quarter of an hour; then a push works again.'
+            Write-UserLine '  If the commands that were run on the Linux host are an earlier form of them, renew them, and a'
+            Write-UserLine "  push takes over from a cut-off one at once:  pinned-sync ssh $configurationName"
+            Write-UserLine "  $untouched"
+            return (New-PushOutcome -Name $configurationName -Problem 'Another session has the destination folder on the Linux host.')
+        }
+    }
     if (-not $step.Ok) {
         Show-StepProblem -Step $step
         Write-UserLine "  $untouched"
@@ -265,6 +298,12 @@ function Invoke-PushRound {
         Write-UserLine "  To put that right:  pinned-sync ssh $configurationName"
         Write-UserLine "  $untouched"
         return (New-PushOutcome -Name $configurationName -Problem 'The destination folder was not prepared for this configuration.')
+    }
+    $hostSetup = @($step.Items | Where-Object { $_.Kind -eq 'File' -and $_.Path -ceq "$stateName/host" })
+    if ($hostSetup.Count -eq 1 -and $hostSetup[0].Change -ne 'Same') {
+        Write-UserLine '  Note: the commands that were run on the Linux host are an earlier form of them. With the'
+        Write-UserLine '  current ones, a push takes over at once from a push that was cut off. To renew them:'
+        Write-UserLine "    pinned-sync ssh $configurationName"
     }
     $theirList = @($step.Items | Where-Object { $_.Kind -eq 'File' -and $_.Path -ceq "$stateName/manifest" })
     $theirs = 'unknown'
@@ -306,6 +345,11 @@ function Invoke-PushRound {
         $lists = @('files')
         if ($sameSize.Count -gt 0) { $lists += 'again' }
     }
+    # For the copying itself, the files that are new to the copy go first, on their own:
+    # only they may be left as a part of a file. (What is sent next names them again,
+    # and finds them there.)
+    $sendLists = $lists
+    if (-not $byContent -and $fresh.Count -gt 0) { $sendLists = @('fresh') + $lists }
 
     # --- Preview: say what would happen, and stop ---------------------------------------
     if ($Preview) {
@@ -401,13 +445,20 @@ function Invoke-PushRound {
     else {
         Write-UserLine 'Copying...'
     }
-    foreach ($list in $lists) {
-        $step = Invoke-PushStep -Context $context -Verb 'send' -Value @($source, $list, 'real') -TimeoutSeconds 86400 -ProgressWord 'copied'
-        foreach ($item in @($step.Items)) {
-            if ($item.Kind -eq 'File' -and ($item.Change -eq 'New' -or $item.Change -eq 'Content')) { [void]$sent.Add([string]$item.Path) }
+    foreach ($list in $sendLists) {
+        for ($attempt = 1; ; $attempt++) {
+            $step = Invoke-PushStep -Context $context -Verb 'send' -Value @($source, $list, 'real') -TimeoutSeconds 86400 -ProgressWord 'copied'
+            foreach ($item in @($step.Items)) {
+                if ($item.Kind -eq 'File' -and ($item.Change -eq 'New' -or $item.Change -eq 'Content')) { [void]$sent.Add([string]$item.Path) }
+            }
+            if ($step.Ok -or -not $step.Lost -or $attempt -ge $script:SendAttempts) { break }
+            # Every file that arrived whole is there to stay, and is not sent again.
+            Write-UserLine "  The connection to the Linux host did not hold. What has arrived is kept. Trying again in $($script:SendRetrySeconds) seconds ($($attempt + 1) of $($script:SendAttempts))..."
+            Wait-Seconds -Seconds $script:SendRetrySeconds
         }
         if (-not $step.Ok) {
             Show-StepProblem -Step $step
+            if ($step.Lost) { Write-UserLine '  What has arrived is kept: the next push sends only what is still missing.' }
             Write-UserLine "  $incomplete"
             # rsync's way of saying that a file was not as the list had it: gone, or in use.
             $changing = ($step.Code -eq 23 -or $step.Code -eq 24)

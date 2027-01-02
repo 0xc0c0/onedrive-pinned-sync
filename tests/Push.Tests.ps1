@@ -22,6 +22,38 @@ Describe 'What went wrong in a step of a push' {
         Get-Problem -Code -1 -Run (New-HelperResult -ExitCode -2 -TimedOut $true) | Should -Be @('It did not finish in time and was stopped.')
     }
 
+    It 'explains the session that rrsync would not let in, and how to renew the commands on the Linux host' {
+        $lines = Get-Problem -Code 12 -Note @(
+            '/usr/bin/rrsync error: Another instance of rrsync is already accessing this directory.'
+            'rsync: connection unexpectedly closed (0 bytes received so far) [sender]'
+            'rsync error: error in rsync protocol data stream (code 12) at io.c(232) [sender=3.2.7]'
+        )
+        ($lines -join ' ') | Should -BeLike 'The Linux host says that another session has the destination folder:*a push that was cut off*or a push from another computer.*quarter of an hour.*pinned-sync ssh team'
+        # Not the words of rsync: they say nothing a person could act on.
+        ($lines -join ' ') | Should -Not -BeLike '*protocol data stream*'
+    }
+
+    It 'tells a session that was kept out, and a connection that did not hold, from other failures: <Case>' -ForEach @(
+        @{ Case = 'rrsync lets one session in at a time'; Code = 12; Note = @('/usr/bin/rrsync error: Another instance of rrsync is already accessing this directory.', 'rsync: connection unexpectedly closed (0 bytes received so far) [sender]'); Expected = 'Busy' }
+        @{ Case = 'the connection went away in the middle'; Code = 12; Note = @('rsync: connection unexpectedly closed (1234 bytes received so far) [sender]'); Expected = 'Lost' }
+        @{ Case = 'the connection was reset'; Code = 12; Note = @('client_loop: send disconnect: Broken pipe', 'rsync: [sender] write error: Broken pipe (32)'); Expected = 'Lost' }
+        @{ Case = 'the host did not answer'; Code = 255; Note = @('ssh: connect to host 192.0.2.10 port 22: Connection timed out'); Expected = 'Lost' }
+        @{ Case = 'the server stopped answering'; Code = 255; Note = @('Timeout, server 192.0.2.10 not responding.'); Expected = 'Lost' }
+        @{ Case = 'nothing moved for too long'; Code = 30; Note = @('rsync error: timeout in data send/receive (code 30)'); Expected = 'Lost' }
+        @{ Case = 'a socket error'; Code = 10; Note = @(); Expected = 'Lost' }
+        @{ Case = 'the key was refused'; Code = 255; Note = @('you@192.0.2.10: Permission denied (publickey).'); Expected = '' }
+        @{ Case = 'the host shows another identity'; Code = 255; Note = @('Host key verification failed.'); Expected = '' }
+        @{ Case = 'rrsync refused what was asked of it'; Code = 12; Note = @('/usr/bin/rrsync error: option --remove-source-files has been disabled on this server.', 'rsync: connection unexpectedly closed (0 bytes received so far) [sender]'); Expected = '' }
+        @{ Case = 'a file could not be read'; Code = 23; Note = @('rsync: [sender] send_files failed to open "x": Permission denied (13)'); Expected = '' }
+        @{ Case = 'too many deletions'; Code = 25; Note = @(); Expected = '' }
+        @{ Case = 'rsync is not installed'; Code = 127; Note = @(); Expected = '' }
+        @{ Case = 'no error'; Code = 0; Note = @(); Expected = '' }
+    ) {
+        InModuleScope OneDrivePinnedSync -Parameters @{ Code = $Code; Note = $Note; Expected = $Expected } {
+            Get-StepFailureKind -Code $Code -Note $Note | Should -Be $Expected
+        }
+    }
+
     It 'passes on what the helper said when it could not run rsync at all, and points to the check' {
         $lines = Get-Problem -Code -1 -Run (New-HelperResult -ExitCode 1 -Value @{ error = 'There is no key for this configuration inside WSL yet.' })
         $lines | Should -Be @('There is no key for this configuration inside WSL yet.', 'To see what is wrong:  pinned-sync check team')

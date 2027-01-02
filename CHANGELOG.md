@@ -32,6 +32,15 @@ Nothing has been released yet. So far:
     changed until a push completes;
   - it copies files whose path on Windows is longer than 260 characters, whether or not
     the long-path setting of Windows is on;
+  - it copes with being cut off. Stopping the tool ends rsync inside WSL as well. A
+    connection that does not hold is tried again, twice. Of a file that is new to the
+    copy, the Linux host keeps the part that arrived, and the next push sends the rest.
+    And the next push takes over at once from a push whose connection was lost, instead
+    of being turned away by rrsync until the Linux host notices, which could take a
+    quarter of an hour. For that, the key now runs a small script on the Linux host
+    (`~/.local/share/onedrive-pinned-sync/receive`), which the setup commands put there.
+    A host that was set up before keeps working; a push notes that the commands can be
+    renewed with `pinned-sync ssh <name>`;
   - `-Preview` says what a push would do without changing anything, and `-Thorough`
     compares every file by content.
 - `linux/pinned-sync-verify`, for the Linux host: checks a copy against the list that came
