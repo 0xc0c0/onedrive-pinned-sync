@@ -65,9 +65,10 @@ Describe 'Initialize-PinnedSyncSsh' {
         }
 
         function Add-Login {
-            param([string] $State, [string[]] $Detail = @())
+            param([string] $State, [string[]] $Detail = @(), [string] $HostSetup = '')
             $value = @{ login = $State }
             if ($Detail.Count -gt 0) { $value['detail'] = $Detail }
+            if ($HostSetup -ne '') { $value['hostsetup'] = $HostSetup }
             $script:Logins.Enqueue((New-HelperResult -Value $value))
         }
     }
@@ -91,7 +92,7 @@ Describe 'Initialize-PinnedSyncSsh' {
         $text | Should -BeLike '*Made a new key*no passphrase*'
         $text | Should -BeLike '*ED25519  SHA256:examplefingerprintexamplefingerprintexample*'
         $text | Should -BeLike '*ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub*'
-        $text | Should -BeLike '*command=\"%s -wo %s\",restrict*'
+        $text | Should -BeLike '*command=\"/bin/sh %s %s %s %s %s\",restrict*'
         $text | Should -BeLike '*SSH is ready.*'
         $script:Clipboard | Should -BeLike "sh -c '*"
     }
@@ -264,6 +265,36 @@ Describe 'Initialize-PinnedSyncSsh' {
         Get-ShownText | Should -BeLike '*clipboard is not available*'
     }
 
+    It 'shows the commands again when the ones that were run on the Linux host are an earlier form, and is ready once they have run' {
+        $script:KeyCreated = 'no'
+        Add-Login 'ok' -HostSetup 'old'
+        Add-Login 'ok' -HostSetup 'current'
+        # identity is the same: y; clipboard: Enter; commands have run: Enter
+        Use-ScriptedConsole -Answer 'y', '', ''
+        Initialize-PinnedSyncSsh -Name 'team' -ConfigPath $script:ConfigPath | Should -BeTrue
+        $text = Get-ShownText
+        $text | Should -BeLike '*The sign-in works. The commands for the Linux host have changed since they were run there.*a push takes over at once from a push that was cut off*Testing the sign-in...*SSH is ready.*'
+        $script:Clipboard | Should -BeLike "sh -c '*"
+        @($script:HelperCalls | Where-Object { $_ -like 'Ubuntu login *' }).Count | Should -Be 2
+    }
+
+    It 'is not ready while the earlier commands are left in place, and says how to carry on' {
+        $script:KeyCreated = 'no'
+        Add-Login 'ok' -HostSetup 'old'
+        Use-ScriptedConsole -Answer 'y', '', 'q'
+        Initialize-PinnedSyncSsh -Name 'team' -ConfigPath $script:ConfigPath | Should -BeFalse
+        Get-ShownText | Should -BeLike '*The commands for the Linux host have changed*To carry on later, run:  pinned-sync ssh team*'
+        Get-ShownText | Should -Not -BeLike '*SSH is ready.*'
+    }
+
+    It 'asks for nothing more where it cannot tell which form of the commands was run' {
+        $script:KeyCreated = 'no'
+        Add-Login 'ok' -HostSetup 'unknown'
+        Use-ScriptedConsole -Answer 'y'
+        Initialize-PinnedSyncSsh -Name 'team' -ConfigPath $script:ConfigPath | Should -BeTrue
+        Get-ShownText | Should -Not -BeLike '*have changed*'
+    }
+
     It 'names the tools that are missing and how to install them, and makes no key' {
         $script:Tools = @('ssh', 'ssh-keygen', 'ssh-keyscan')
         Use-ScriptedConsole
@@ -415,8 +446,11 @@ Describe 'The commands for the Linux host' {
         $text | Should -BeLike '*name="team"*'
     }
 
-    It 'restrict the key to rsync into the folder' {
-        Get-TestScript | Should -BeLike '*command=\"%s -wo %s\",restrict %s*'
+    It 'restrict the key to the script that runs rsync into the folder' {
+        $text = Get-TestScript
+        $text | Should -BeLike '*command=\"/bin/sh %s %s %s %s %s\",restrict %s\n" "$lib/receive" "$name" "$dest" "$tool" "$word" "$key"*'
+        # What that script ends with: rrsync, for writing only, into the folder.
+        $text | Should -BeLike '*"$tool" -wo "$dest"*'
     }
 
     It 'can be pasted into bash, zsh or fish: one quoted block, no single quote or exclamation mark inside, Unix line ends' {

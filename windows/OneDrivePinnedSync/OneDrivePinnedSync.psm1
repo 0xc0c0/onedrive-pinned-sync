@@ -58,6 +58,24 @@ $script:InternalDistributionPattern = '^(docker-desktop(-data)?|rancher-desktop(
 $script:ModuleRoot = $PSScriptRoot
 $script:WslHelperText = ''
 
+# The script the setup commands put on the Linux host, and the number of the form of that
+# setup. The number goes up when the commands change in a way that matters to a setup
+# made earlier; the check then says that the commands should be run there again.
+#   1  the key runs rrsync directly
+#   2  the key runs the script, which ends a session that a cut-off push left behind
+$script:ReceiveScriptText = ''
+$script:HostSetupVersion = 2
+
+# When the Linux host says that another session has the destination folder, a push waits
+# for it: this often, this many seconds apart.
+$script:BusyRetryCount = 15
+$script:BusyRetrySeconds = 20
+
+# How many times the copying is tried when the connection does not hold, and the pause
+# between two tries.
+$script:SendAttempts = 3
+$script:SendRetrySeconds = 20
+
 # Names that OneDrive itself does not sync. They are skipped by the check and by the push.
 $script:DefaultExclude = @('~$*', '*.tmp', 'desktop.ini', 'Thumbs.db')
 

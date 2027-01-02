@@ -197,9 +197,15 @@ function Get-ConfigurationPrerequisite {
     $login = Get-HelperValue $inspect 'login' 'skipped'
     $sensitive = @([string]$Configuration.RemoteHost, [string]$Configuration.RemoteUser, [string]$Configuration.RemotePath)
     if ($login -eq 'ok') {
-        $results.Add((New-PrereqResult -Id 'ssh-login' -Configuration $name -Status 'OK' `
-                    -Detail "The key signs in as $($Configuration.RemoteUser), and the Linux host lets it do one thing: write into the folder prepared for this configuration ($($Configuration.RemotePath))." `
-                    -Sensitive $sensitive))
+        $detail = @("The key signs in as $($Configuration.RemoteUser), and the Linux host lets it do one thing: write into the folder prepared for this configuration ($($Configuration.RemotePath)).")
+        if ((Get-HelperValue $inspect 'hostsetup' 'unknown') -eq 'old') {
+            $detail += 'The commands that were run on the Linux host are an earlier form of them. Pushes work; but one that is cut off can keep the next one out for a quarter of an hour.'
+            $results.Add((New-PrereqResult -Id 'ssh-login' -Configuration $name -Status 'Warning' -Detail $detail `
+                        -Fix "$sshFix   It shows the current commands for the Linux host." -Sensitive $sensitive))
+        }
+        else {
+            $results.Add((New-PrereqResult -Id 'ssh-login' -Configuration $name -Status 'OK' -Detail $detail -Sensitive $sensitive))
+        }
     }
     elseif ($login -eq 'skipped') {
         $results.Add((New-PrereqResult -Id 'ssh-login' -Configuration $name -Status 'Skipped' -Detail 'Needs the items above.'))

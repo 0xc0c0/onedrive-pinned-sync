@@ -16,6 +16,13 @@ function Get-RemoteSetupScript {
     # it as belonging to this configuration, and add the key to ~/.ssh/authorized_keys so
     # that it can do one thing only: let rsync write into that folder.
     #
+    # What the key runs is a small script that the commands put in
+    # ~/.local/share/onedrive-pinned-sync (Resources/pinned-sync-receive.sh). It ends a
+    # session that a cut-off push of this same key left behind, and runs rrsync. That
+    # folder is one the key cannot write into: the destination may not be a settings
+    # folder, nor hold the home folder. The last word of the command stands for the key:
+    # a stretch of the key itself, which is not secret.
+    #
     # Everything is checked before anything is changed. The destination folder must be new,
     # empty, or already marked for this configuration: whatever else is in it would be
     # deleted by the first push. It may not be a settings folder such as ~/.ssh, where a
@@ -58,7 +65,8 @@ function Get-RemoteSetupScript {
         'code=0'
         '"$tool" -h >/dev/null 2>&1 || code=$?'
         'if [ "$code" -ge 126 ]; then echo "rrsync is installed but does not start. It needs python3."; exit 1; fi'
-        'for value in "$dest" "$tool"; do'
+        'lib="$HOME/.local/share/onedrive-pinned-sync"'
+        'for value in "$dest" "$tool" "$lib"; do'
         '  if [ -n "$(printf %s "$value" | tr -d "A-Za-z0-9._/-")" ]; then echo "The path $value has characters this setup cannot handle."; exit 1; fi'
         'done'
         'case "$HOME/" in "$dest"/*) echo "$dest is your home folder, or contains it. Choose a folder of its own for the copy."; exit 1 ;; esac'
@@ -75,15 +83,22 @@ function Get-RemoteSetupScript {
         'list="$HOME/.ssh/authorized_keys"'
         'new="$list.pinned-sync-new"'
         'old="$list.pinned-sync-old"'
-        'mkdir -p "$dest/.pinned-sync" "$HOME/.ssh"'
+        'mkdir -p "$dest/.pinned-sync" "$HOME/.ssh" "$lib"'
+        'cat > "$lib/receive.new" <<"PINNED_SYNC_RECEIVE"'
+        (Get-ReceiveScriptText)
+        'PINNED_SYNC_RECEIVE'
+        'cat "$lib/receive.new" > "$lib/receive"'
+        'rm -f "$lib/receive.new"'
         'printf "%s\n" "$name" > "$mark"'
+        ('printf "%s\n" "{0}" > "$dest/.pinned-sync/host"' -f $script:HostSetupVersion)
         'touch "$list"'
         'cp -p "$list" "$old"'
         'blob=$(printf %s "$key" | cut -d" " -f2)'
         'code=0'
         'grep -vF -- "$blob" "$old" > "$new" || code=$?'
         'if [ "$code" -gt 1 ]; then rm -f "$new" "$old"; echo "Could not read $list. Nothing was changed."; exit 1; fi'
-        'printf "command=\"%s -wo %s\",restrict %s\n" "$tool" "$dest" "$key" >> "$new"'
+        'word=pinned-sync-key-$(printf %s "$blob" | tr -cd "A-Za-z0-9" | cut -c26-45)'
+        'printf "command=\"/bin/sh %s %s %s %s %s\",restrict %s\n" "$lib/receive" "$name" "$dest" "$tool" "$word" "$key" >> "$new"'
         'before=$(grep -c "" "$old" || true)'
         'same=$(grep -cF -- "$blob" "$old" || true)'
         'after=$(grep -c "" "$new" || true)'
@@ -116,8 +131,11 @@ function Test-RemoteLogin {
         $detail = @(Get-HelperFailure $run)
     }
     return [pscustomobject]@{
-        State  = $state
-        Detail = $detail
+        State     = $state
+        Detail    = $detail
+        # Whether the commands that were run on the Linux host are the ones this version
+        # of the tool shows: current, old, or unknown.
+        HostSetup = (Get-HelperValue $run 'hostsetup' 'unknown')
     }
 }
 

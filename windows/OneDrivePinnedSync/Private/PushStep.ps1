@@ -1,6 +1,33 @@
 # One step of a push: a request to the helper inside WSL that runs rsync against the
 # destination, and the reading of what rsync answered.
 
+function Get-StepFailureKind {
+    # Two ways for a step to fail that a push can do something about.
+    #
+    #   Busy   the Linux host did not let this session into the destination folder,
+    #          because another one has it: a push that was cut off and that the host has
+    #          not given up on yet, or a push from another computer.
+    #   Lost   the connection did not hold, or was not made.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)] [int] $Code,
+        [AllowNull()] [AllowEmptyCollection()] [string[]] $Note
+    )
+
+    $text = @($Note | Where-Object { $_ }) -join "`n"
+    if ($text -match 'Another instance of rrsync is already accessing') { return 'Busy' }
+    if ($Code -eq 255) {
+        if ($text -match 'host key verification failed|identification has changed|host key is known|permission denied') { return '' }
+        return 'Lost'
+    }
+    if ($Code -eq 10 -or $Code -eq 30 -or $Code -eq 35) { return 'Lost' }
+    # What rsync says when the other end goes away in the middle. A refusal by rrsync
+    # ends the same way, and is not that.
+    if ($Code -eq 12 -and $text -notmatch 'rrsync error') { return 'Lost' }
+    return ''
+}
+
 function Get-PushProblem {
     # What went wrong in a step, in sentences for the person.
     [CmdletBinding()]
@@ -25,6 +52,16 @@ function Get-PushProblem {
     $said = @($Note | Where-Object { $_ -and $_ -notmatch '^cannot delete non-empty directory' })
     $last = @($said | Select-Object -Last 5 | ForEach-Object { "  $_" })
     $text = $said -join "`n"
+
+    if ((Get-StepFailureKind -Code $Code -Note $said) -eq 'Busy') {
+        return @(
+            'The Linux host says that another session has the destination folder: a push that was cut off'
+            'and that the host has not given up on yet, or a push from another computer. The host lets'
+            'go of a cut-off push when it notices that the connection is gone, which can take a quarter'
+            'of an hour.'
+            "If the commands on the Linux host are an earlier form of them, renew them, and a push takes over from a cut-off one at once:  pinned-sync ssh $name"
+        )
+    }
 
     switch ($Code) {
         127 {
@@ -63,6 +100,8 @@ function Invoke-PushStep {
     #   Proofs    the same, for the second run of "finish"
     #   Proved    that second run reported no error
     #   Problem   sentences that say what went wrong, when Ok is not true
+    #   Busy      it failed because another session has the destination folder
+    #   Lost      it failed because the connection did not hold
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param(
@@ -128,8 +167,10 @@ function Invoke-PushStep {
     $notes = @(Get-HelperValueList $run 'note')
     $ok = (-not $run.TimedOut) -and ($run.ExitCode -eq 0) -and ($code -eq 0)
     $problem = @()
+    $kind = ''
     if (-not $ok) {
         $problem = @(Get-PushProblem -Configuration $configuration -Run $run -Code $code -Note $notes)
+        if (-not $run.TimedOut -and $run.ExitCode -eq 0 -and $code -ge 0) { $kind = Get-StepFailureKind -Code $code -Note $notes }
     }
 
     return [pscustomobject]@{
@@ -141,5 +182,7 @@ function Invoke-PushStep {
         Proved  = $proved
         Notes   = $notes
         Problem = $problem
+        Busy    = ($kind -eq 'Busy')
+        Lost    = ($kind -eq 'Lost')
     }
 }

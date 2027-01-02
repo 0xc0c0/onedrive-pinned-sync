@@ -48,10 +48,10 @@ function Get-LabProblem {
 
 function Invoke-Lab {
     # Runs a program with a time limit and returns its exit code and output.
-    param([string] $FilePath, [string[]] $ArgumentList = @(), [string] $InputText = '', [hashtable] $Environment = @{}, [int] $TimeoutSeconds = 60, [scriptblock] $OnOutputLine = $null)
+    param([string] $FilePath, [string[]] $ArgumentList = @(), [string] $InputText = '', [hashtable] $Environment = @{}, [int] $TimeoutSeconds = 60, [scriptblock] $OnOutputLine = $null, [switch] $HoldInput)
 
-    InModuleScope OneDrivePinnedSync -Parameters @{ FilePath = $FilePath; ArgumentList = $ArgumentList; InputText = $InputText; Environment = $Environment; TimeoutSeconds = $TimeoutSeconds; OnOutputLine = $OnOutputLine } {
-        Invoke-NativeCommand -FilePath $FilePath -ArgumentList $ArgumentList -InputText $InputText -Environment $Environment -TimeoutSeconds $TimeoutSeconds -OnOutputLine $OnOutputLine
+    InModuleScope OneDrivePinnedSync -Parameters @{ FilePath = $FilePath; ArgumentList = $ArgumentList; InputText = $InputText; Environment = $Environment; TimeoutSeconds = $TimeoutSeconds; OnOutputLine = $OnOutputLine; HoldInput = [bool]$HoldInput } {
+        Invoke-NativeCommand -FilePath $FilePath -ArgumentList $ArgumentList -InputText $InputText -Environment $Environment -TimeoutSeconds $TimeoutSeconds -OnOutputLine $OnOutputLine -HoldInput:$HoldInput
     }
 }
 
@@ -208,8 +208,10 @@ function Use-LabWsl {
         }
         $limit = 120
         if ($TimeoutSeconds) { $limit = $TimeoutSeconds }
+        # Standard input is held open or not, as the module asked: the helper script
+        # ends rsync when it closes.
         Invoke-Lab -FilePath $ArgumentList[$index + 1] -ArgumentList @($ArgumentList | Select-Object -Skip ($index + 2)) `
-            -InputText ([string]$InputText) -Environment $script:WslEnvironment -TimeoutSeconds $limit -OnOutputLine $OnOutputLine
+            -InputText ([string]$InputText) -Environment $script:WslEnvironment -TimeoutSeconds $limit -OnOutputLine $OnOutputLine -HoldInput:([bool]$HoldInput)
     }
 }
 

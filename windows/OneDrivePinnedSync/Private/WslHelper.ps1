@@ -46,11 +46,37 @@ function Get-WslHelperInput {
     [OutputType([string])]
     param(
         [Parameter(Mandatory = $true)] [string] $Verb,
-        [AllowEmptyCollection()] [string[]] $Argument = @()
+        [AllowEmptyCollection()] [string[]] $Argument = @(),
+        # Values the script reads under names that start with PINNED_SYNC_.
+        [hashtable] $Setting = @{}
     )
 
     $words = @(@($Verb) + @($Argument) | ForEach-Object { ConvertTo-ShellWord -Value ([string]$_) })
-    return (": 2>/dev/null`n" + 'set -- ' + ($words -join ' ') + "`n" + (Get-WslHelperText))
+    $text = ": 2>/dev/null`n" + 'set -- ' + ($words -join ' ') + "`n"
+    foreach ($name in @($Setting.Keys | Sort-Object)) {
+        if ([string]$name -cnotmatch '^PINNED_SYNC_[A-Z_]+$') { throw "This is not a setting of the helper script: $name" }
+        $text += [string]$name + '=' + (ConvertTo-ShellWord -Value ([string]$Setting[$name])) + "`n"
+    }
+    return ($text + (Get-WslHelperText))
+}
+
+function Get-ReceiveScriptText {
+    # The script that the setup commands put on the Linux host (see
+    # Resources/pinned-sync-receive.sh). The commands carry it between single quotes, and
+    # are pasted into shells that act on an exclamation mark, so it may hold neither.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    if ($script:ReceiveScriptText -eq '') {
+        $path = Join-Path -Path (Join-Path -Path $script:ModuleRoot -ChildPath 'Resources') -ChildPath 'pinned-sync-receive.sh'
+        $text = [System.IO.File]::ReadAllText($path).Replace("`r`n", "`n").TrimEnd("`n")
+        if ($text.Contains("'") -or $text.Contains('!')) {
+            throw 'The script for the Linux host holds a single quote or an exclamation mark, which the setup commands cannot carry.'
+        }
+        $script:ReceiveScriptText = $text
+    }
+    return $script:ReceiveScriptText
 }
 
 function Invoke-WslHelper {
@@ -66,7 +92,9 @@ function Invoke-WslHelper {
         [AllowNull()] [scriptblock] $OnLine = $null,
         # Run the request as root inside the distribution. From Windows that needs no
         # password: whoever may use the Windows account may be root in its distributions.
-        [switch] $AsRoot
+        [switch] $AsRoot,
+        # More values for the script, under names that start with PINNED_SYNC_.
+        [hashtable] $Setting = @{}
     )
 
     $arguments = @()
@@ -74,10 +102,16 @@ function Invoke-WslHelper {
     if ($AsRoot) { $arguments += @('--user', 'root') }
     $arguments += @('--exec', 'sh', '-s')
 
+    # Standard input is kept open while the request runs, and the script is told so: it
+    # then ends rsync as soon as this side goes away (see GUARD in the script). It is also
+    # told which form of the setup on the Linux host this version of the tool makes.
+    $settings = @{ PINNED_SYNC_GUARD = '1'; PINNED_SYNC_HOST_SETUP = [string]$script:HostSetupVersion }
+    foreach ($name in @($Setting.Keys)) { $settings[[string]$name] = [string]$Setting[$name] }
     $call = @{
         ArgumentList   = $arguments
-        InputText      = (Get-WslHelperInput -Verb $Verb -Argument $Argument)
+        InputText      = (Get-WslHelperInput -Verb $Verb -Argument $Argument -Setting $settings)
         TimeoutSeconds = $TimeoutSeconds
+        HoldInput      = $true
     }
     if ($null -ne $OnLine) { $call['OnOutputLine'] = $OnLine }
     $run = Invoke-Wsl @call

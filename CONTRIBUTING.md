@@ -87,6 +87,10 @@ reads the files at the destination and compares them with the source, puts the l
 push left there to `sha256sum --check`, and runs `linux/pinned-sync-verify` on the folder.
 A test of a new way for a push to go wrong should do the same.
 
+`tests/CutOff.Tests.ps1` cuts pushes off: it slows a transfer down, freezes it part-way
+or ends it, and pushes again. It is the test to run before changing anything about how
+rsync is started or stopped, or about the script for the Linux host.
+
 `tests/Wsl.Tests.ps1` works inside your real distribution, which is why it has to be asked
 for. It creates two folders under `~/.config/onedrive-pinned-sync` and one under `/tmp`,
 and starts an SSH server there as your account in the distribution, on a port of
@@ -140,6 +144,17 @@ it runs only with `PINNED_SYNC_WSL_INSTALL_TESTS=1` as well, which CI sets.
 - The helper script must run in any POSIX `sh` (dash, bash, busybox): no bash-only
   syntax. It checks every value it is given, although the Windows side has checked it
   already. Add a request there rather than building a command line in PowerShell.
+- Every request keeps the helper script's standard input open while it runs
+  (`Invoke-NativeCommand -HoldInput`), and the script ends rsync when that input closes
+  (`GUARD`). So whatever runs long inside WSL has to go through `run_rsync`, or watch the
+  input the same way: nothing may carry on in there after the tool has gone.
+- The script for the Linux host (`Resources/pinned-sync-receive.sh`) is carried inside
+  the quoted block of commands a person pastes, so it may hold no single quote and no
+  exclamation mark; a test checks that. It must run in dash, bash, zsh and busybox, which
+  agree on less than one would think (see the note on `kill` in it). When the commands
+  for the Linux host change in a way that matters to a host set up earlier, raise
+  `$script:HostSetupVersion`: the push and the check then say that they should be run
+  again, and `pinned-sync ssh` shows them.
 - `check` is read-only, and that includes the Linux distribution and the Linux host. Code
   that changes something belongs in a setup command that says what it is about to do.
   Where the tool could put a finding right itself, the check attaches a repair to its

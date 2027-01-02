@@ -13,7 +13,8 @@ function Initialize-PinnedSyncSsh {
          good reason to trust it;
       4. shows the commands to run once on the Linux host. They add the key with a
          restriction: it can write into the destination folder and do nothing else. Then
-         it tests the sign-in.
+         it tests the sign-in. If the commands were run there in an earlier form, it
+         shows the current ones, to be run again.
 
     Everything is kept in one folder inside the Linux distribution,
     ~/.config/onedrive-pinned-sync/<name>. Your own ~/.ssh/config and keys are not used
@@ -135,9 +136,17 @@ function Initialize-PinnedSyncSsh {
     $refused = 0
     for ($round = 0; $round -lt 20; $round++) {
         if ($null -ne $login) {
-            if ($login.State -eq 'ok') { break }
-            foreach ($line in @(Get-LoginProblem -State $login.State -Configuration $configuration -Detail $login.Detail)) {
-                Write-UserLine $line
+            $renew = ($login.State -eq 'ok' -and [string](Get-PropertyValue $login 'HostSetup' '') -eq 'old')
+            if ($login.State -eq 'ok' -and -not $renew) { break }
+            if ($renew) {
+                Write-UserLine 'The sign-in works. The commands for the Linux host have changed since they were run there.'
+                Write-UserLine 'With the current ones, a push takes over at once from a push that was cut off; with the'
+                Write-UserLine 'earlier ones, the host turns it away until it has given up on the other. Run them again:'
+            }
+            else {
+                foreach ($line in @(Get-LoginProblem -State $login.State -Configuration $configuration -Detail $login.Detail)) {
+                    Write-UserLine $line
+                }
             }
             if ($login.State -eq 'hostkey') {
                 Write-UserLine $later
@@ -174,7 +183,7 @@ function Initialize-PinnedSyncSsh {
         $login = Test-RemoteLogin -Distribution $distribution -Configuration $configuration
     }
 
-    if ($null -eq $login -or $login.State -ne 'ok') {
+    if ($null -eq $login -or $login.State -ne 'ok' -or [string](Get-PropertyValue $login 'HostSetup' '') -eq 'old') {
         Write-UserLine $later
         return $false
     }

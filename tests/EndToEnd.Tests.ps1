@@ -156,7 +156,7 @@ Describe 'Setting up a configuration from start to finish' -Skip:($script:LabPro
     It 'leaves on the Linux host one restricted line for the key, and a destination folder marked for the configuration' {
         $lines = @(Get-AuthorizedKey)
         $lines.Count | Should -Be 1
-        $lines[0] | Should -Match ('^command="/[^" ]*rrsync -wo ' + [regex]::Escape($script:Destination) + '",restrict ssh-ed25519 [A-Za-z0-9+/=]+ onedrive-pinned-sync:general$')
+        $lines[0] | Should -Match ('^command="/bin/sh /[^" ]*/\.local/share/onedrive-pinned-sync/receive general ' + [regex]::Escape($script:Destination) + ' /[^" ]*rrsync pinned-sync-key-[A-Za-z0-9]{20}",restrict ssh-ed25519 [A-Za-z0-9+/=]+ onedrive-pinned-sync:general$')
         Get-Content -LiteralPath (Join-Path -Path (Join-Path -Path $script:Destination -ChildPath '.pinned-sync') -ChildPath 'target') | Should -Be 'general'
         Get-LabFileMode -Path $script:Destination | Should -Be '700'
     }
@@ -266,7 +266,7 @@ Describe 'Setting up a configuration from start to finish' -Skip:($script:LabPro
         $lines = @(Get-AuthorizedKey)
         $lines.Count | Should -Be 2
         $lines[0] | Should -BeLike '* someone-else'
-        $lines[1] | Should -BeLike 'command="*rrsync -wo *",restrict ssh-ed25519 * onedrive-pinned-sync:general'
+        $lines[1] | Should -BeLike 'command="/bin/sh */receive general * */rrsync pinned-sync-key-*",restrict ssh-ed25519 * onedrive-pinned-sync:general'
         (Get-LabCheck -Id 'ssh-login').Status | Should -Be 'OK'
     }
 

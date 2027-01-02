@@ -174,10 +174,14 @@ folder. It works in a fixed order and stops at the first thing that is not right
    before. Files that are in the record and no longer in the source are to be deleted
    from the copy.
 4. **The destination.** It asks the Linux host whether the destination is the folder that
-   was prepared for this configuration. If not, it stops.
+   was prepared for this configuration. If not, it stops. If another session has the
+   folder there, it waits for it, for up to five minutes.
 5. **The copying.** From here on the copy changes, and it is marked as being changed
    until the push completes. Files to be deleted are deleted; then rsync copies exactly
-   the files in the list. A file is complete at the destination or not there at all.
+   the files in the list. A file is complete at the destination or not there at all,
+   with one exception, for a file that is new to the copy
+   ([below](#when-a-push-is-cut-off)). If the connection does not hold, the copying is
+   tried again, twice.
 6. **The source again.** It lists the source once more. If a file was added, removed or
    changed since the list was made, what was copied may not be what the list says, so
    the push starts again, once.
@@ -234,6 +238,35 @@ What a push deletes, and what it never does:
 - **It never writes outside the destination folder**, and cannot: the key is limited to
   it. It never writes into the source folder either; what it needs to remember is kept
   under `%LOCALAPPDATA%`.
+
+### When a push is cut off
+
+A connection drops, a laptop goes to sleep, or you stop the tool. None of that loses what
+was copied, and none of it should keep the next push out:
+
+- **Stopping the tool stops rsync.** Ctrl+C, closing the window, or ending a scheduled
+  run ends rsync inside WSL as well, and rsync closes its connection properly, so the
+  Linux host is not left waiting.
+- **What has arrived stays.** A file that arrived whole is not sent again. Of a file that
+  is new to the copy, the Linux host keeps the part that arrived, under the file's own
+  name, and the next push sends only the rest. That matters for large files on a slow
+  connection. A file that replaces an older version is different: the older version
+  stays whole until the new one has arrived. Until a push completes, the copy is marked
+  as being changed, and `pinned-sync-verify` says so.
+- **A connection that does not hold is tried again**, twice, twenty seconds apart. If
+  that does not help, the push ends with `Not pushed: ...`, and the next push carries on
+  from what is there.
+- **The next push takes over from one that was cut off.** When a connection is lost
+  without a word, the Linux host can take a quarter of an hour to notice, and until then
+  rsync there keeps the destination folder to itself. The small script that the key runs
+  on the Linux host ends such a leftover session of the same key first: it asks it to
+  stop, which has rsync keep the part of a file it had, and stops it after five seconds
+  if it has not. A session of another key is another computer at work, and is left
+  alone; then the push waits, trying every twenty seconds for up to five minutes.
+
+That script is part of the commands for the Linux host since this version. A host that
+was set up before has the key run rrsync directly. Pushes work as they did, and a push
+says so in a note; to renew the commands, run `pinned-sync ssh <name>`, which shows them.
 
 Good to know:
 
@@ -392,7 +425,7 @@ on this device**, and wait for OneDrive to finish downloading.
 | Windows               | `%APPDATA%\onedrive-pinned-sync\config.json`: the configurations. No secrets. |
 | Windows               | `%LOCALAPPDATA%\onedrive-pinned-sync\state\<name>\`: what this computer remembers about its pushes (the last list, with sizes and times), and the working files of the push that is running. No secrets. Without it a push still works; it then deletes nothing. |
 | The WSL distribution  | `~/.config/onedrive-pinned-sync/<name>/`: the configuration's SSH key, the identity of its Linux host that you accepted, a one-line file used to test the sign-in, and an empty folder the push uses when it deletes |
-| The Linux host, by you | What you paste there during setup: the destination folder, a small marker file in it (`.pinned-sync/target`), and one line in `~/.ssh/authorized_keys` |
+| The Linux host, by you | What you paste there during setup: the destination folder, two small files in it (`.pinned-sync/target`, which names the configuration, and `.pinned-sync/host`, which says which form of the commands was run), one line in `~/.ssh/authorized_keys`, and the script that line names, `~/.local/share/onedrive-pinned-sync/receive` |
 | The Linux host, by a push | The files of the copy and, in `.pinned-sync/`, the list (`manifest`), the record of the push (`status`) and a folder for files that are arriving (`tmp`) |
 
 The source folder is only ever read.
@@ -400,11 +433,15 @@ The source folder is only ever read.
 About the key:
 
 - **It has no passphrase**, because the push has to run unattended. In exchange, the line
-  that lets it in on the Linux host limits it: `command="rrsync -wo <folder>",restrict`.
-  With that, the key can write into the one folder. It cannot open a shell, run a
-  command, read the copy back, write anywhere else, or forward anything. The tool tests
-  this each time it tests the sign-in, and reports a key that is let in without the
-  limit.
+  that lets it in on the Linux host limits it:
+  `command="/bin/sh <the script> <name> <folder> <rrsync> <a word for the key>",restrict`.
+  The script ends a session that a cut-off push of the same key left behind, and then
+  runs `rrsync -wo <folder>`. With that, the key can write into the one folder. It
+  cannot open a shell, run a command, read the copy back, write anywhere else, or forward
+  anything. The tool tests this each time it tests the sign-in, and reports a key that
+  is let in without the limit. The script is in a folder the key cannot write into, it
+  writes nothing itself, and it is short enough to read:
+  [`pinned-sync-receive.sh`](windows/OneDrivePinnedSync/Resources/pinned-sync-receive.sh).
 - **It is used for nothing else, and nothing else is used.** Your own `~/.ssh/config`,
   keys and SSH agent inside WSL play no part, and are not changed. Your
   `~/.ssh/known_hosts` there is only read, to recognise a host you already trust.
@@ -453,6 +490,14 @@ it:
   could never be verified with other files in it, so the commands stop. Choose a new
   folder with `pinned-sync edit <name>`, or move the files out of that one, then run
   `pinned-sync ssh <name>` for the commands again.
+- **"Another instance of rrsync is already accessing this directory"**, or **"another
+  session has the destination folder"**. A push was cut off, and the Linux host has not
+  noticed yet that its connection is gone; or another computer is pushing to the same
+  folder. With the current commands on the Linux host, a push takes over from a cut-off
+  one of its own at once, so this only comes up for a host that was set up with an
+  earlier version, or for another computer. The push waits up to five minutes. To renew
+  the commands, run `pinned-sync ssh <name>`. Without that, it clears by itself within
+  about a quarter of an hour.
 - **"Not pushed: Not every file in the source is kept on this device."** In File Explorer,
   right-click the folder, choose **Always keep on this device**, wait for OneDrive to
   finish, and push again. Nothing was copied.

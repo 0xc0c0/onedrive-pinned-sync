@@ -208,6 +208,12 @@ function Invoke-NativeCommand {
     # OnOutputLine, if given, is called with each line the program prints on its standard
     # output, as the line arrives: for a program that runs long enough for a person to
     # wonder what it is doing. What it prints is still all returned at the end.
+    #
+    # With HoldInput, the program's standard input stays open after InputText for as long
+    # as this function is at work, and closes when it leaves: when the program has ended,
+    # when the time limit is reached, and also when this PowerShell is stopped or goes
+    # away. A program can take the closing as the sign that nobody is waiting for it any
+    # more (the helper script inside WSL does: see GUARD there).
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param(
@@ -216,7 +222,8 @@ function Invoke-NativeCommand {
         [hashtable] $Environment = @{},
         [AllowEmptyString()] [string] $InputText = '',
         [ValidateRange(1, 604800)] [int] $TimeoutSeconds = 90,
-        [AllowNull()] [scriptblock] $OnOutputLine = $null
+        [AllowNull()] [scriptblock] $OnOutputLine = $null,
+        [switch] $HoldInput
     )
 
     $startInfo = New-Object -TypeName System.Diagnostics.ProcessStartInfo
@@ -268,10 +275,14 @@ function Invoke-NativeCommand {
         # a question gets no answer rather than waiting.
         $inputPipe = $process.StandardInput.BaseStream
         $inputClosed = $false
+        $inputFlushed = $false
         $pendingWrite = $null
-        if ($InputText -eq '') {
+        if ($InputText -eq '' -and -not $HoldInput) {
             $inputPipe.Close()
             $inputClosed = $true
+        }
+        elseif ($InputText -eq '') {
+            $inputFlushed = $true
         }
         else {
             $bytes = (New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false).GetBytes($InputText)
@@ -285,7 +296,7 @@ function Invoke-NativeCommand {
             while ($null -ne $pendingLine -and $pendingLine.IsCompleted) {
                 $pendingLine = Read-ArrivedLine -Reader $process.StandardOutput -Pending $pendingLine -Collected $arrived -OnOutputLine $OnOutputLine
             }
-            if (-not $inputClosed -and $pendingWrite.IsCompleted) {
+            if (-not $HoldInput -and -not $inputClosed -and $pendingWrite.IsCompleted) {
                 try {
                     $inputPipe.Close()
                 }
@@ -293,6 +304,16 @@ function Invoke-NativeCommand {
                     Write-Verbose "Closing the input of ${FilePath} failed: $($_.Exception.Message)"
                 }
                 $inputClosed = $true
+            }
+            elseif ($HoldInput -and -not $inputFlushed -and $pendingWrite.IsCompleted) {
+                # The pipe stays open, so what was written has to be sent on its way.
+                try {
+                    $inputPipe.Flush()
+                }
+                catch {
+                    Write-Verbose "Sending the input of ${FilePath} failed: $($_.Exception.Message)"
+                }
+                $inputFlushed = $true
             }
             if ([System.DateTime]::UtcNow -ge $deadline) {
                 $timedOut = $true
@@ -372,10 +393,22 @@ function Invoke-Wsl {
         [Parameter(Mandatory = $true)] [string[]] $ArgumentList,
         [AllowEmptyString()] [string] $InputText = '',
         [ValidateRange(1, 604800)] [int] $TimeoutSeconds = 90,
-        [AllowNull()] [scriptblock] $OnOutputLine = $null
+        [AllowNull()] [scriptblock] $OnOutputLine = $null,
+        [switch] $HoldInput
     )
 
-    return Invoke-NativeCommand -FilePath 'wsl.exe' -ArgumentList $ArgumentList -Environment @{ WSL_UTF8 = '1' } -InputText $InputText -TimeoutSeconds $TimeoutSeconds -OnOutputLine $OnOutputLine
+    return Invoke-NativeCommand -FilePath 'wsl.exe' -ArgumentList $ArgumentList -Environment @{ WSL_UTF8 = '1' } -InputText $InputText -TimeoutSeconds $TimeoutSeconds -OnOutputLine $OnOutputLine -HoldInput:$HoldInput
+}
+
+function Wait-Seconds {
+    # A pause between two tries. (A function of its own, so that tests need not wait.)
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'It waits for a number of seconds.')]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [ValidateRange(0, 3600)] [int] $Seconds
+    )
+
+    if ($Seconds -gt 0) { Start-Sleep -Seconds $Seconds }
 }
 
 function Invoke-ConsoleProgram {

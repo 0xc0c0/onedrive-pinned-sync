@@ -28,6 +28,11 @@
 # source, the list the push left there is put to sha256sum --check, and
 # linux/pinned-sync-verify is run on the folder.
 #
+# The last test of the second part stops a push half-way: it starts the tool as a
+# process of its own, ends that process while rsync is copying, and looks whether rsync
+# inside the distribution ends with it. For that one test the stand-in Linux host is made
+# slow, by a stand-in for rrsync in the same folder under /tmp.
+#
 # One test changes what the distribution has installed: it has this tool install OpenVPN
 # there, with apt-get, as root. It runs only where PINNED_SYNC_WSL_INSTALL_TESTS is 1 as
 # well, as in CI.
@@ -577,7 +582,7 @@ Describe 'A push from Windows, through WSL, to an SSH server inside the distribu
         $state = Get-CopyState
         $state.Complete | Should -BeTrue -Because $state.Said
         $state.Files | Should -BeNullOrEmpty
-        $state.Own | Should -BeExactly @('.pinned-sync/target')
+        $state.Own | Should -BeExactly @('.pinned-sync/host', '.pinned-sync/target')
     }
 
     It 'copies every file, and the copy holds what the source holds' {
@@ -601,7 +606,7 @@ Describe 'A push from Windows, through WSL, to an SSH server inside the distribu
         # names the configuration skips, and not the folder with nothing in it.
         $state.Files | Should -BeExactly $expected
         $state.Folders | Should -BeExactly @(Get-ExpectedFolder -Line $expected)
-        $state.Own | Should -BeExactly @('.pinned-sync/manifest', '.pinned-sync/status', '.pinned-sync/target', '.pinned-sync/tmp')
+        $state.Own | Should -BeExactly @('.pinned-sync/host', '.pinned-sync/manifest', '.pinned-sync/status', '.pinned-sync/target', '.pinned-sync/tmp')
         # The list the push left there agrees with the files, for sha256sum and for the checker.
         $state.Checked | Should -Be '0' -Because $state.Said
         $state.Verified | Should -Be '0' -Because $state.Report
@@ -747,5 +752,129 @@ Describe 'A push from Windows, through WSL, to an SSH server inside the distribu
                 "rm -rf `"`$source/$($folders[0])`""
             ) | Out-Null
         }
+    }
+
+    It 'does not leave rsync running inside the distribution when the tool is stopped, and the next push carries on' {
+        if ($script:Unusable) { Set-ItResult -Skipped -Because $script:Unusable; return }
+        Use-ScriptedConsole
+        Use-PinnedSource
+        if (-not $script:PinKept) {
+            Set-ItResult -Skipped -Because 'the tool is started as a process of its own here, which reads the attributes as they are'
+            return
+        }
+
+        # The "Linux host" is made slow for this test, so that the copying of one file
+        # takes long enough to be stopped: a stand-in for rrsync lets what arrives through
+        # a little at a time (about 400 KB a second) and hands it to the real one.
+        $slow = "$($script:HostRoot)/slow"
+        $list = "$($script:HostRoot)/host-home/.ssh/authorized_keys"
+        $child = $null
+        try {
+            $made = Invoke-InWsl -Line @(
+                'set -eu'
+                "slow=$(ConvertTo-Quoted $slow)"
+                "list=$(ConvertTo-Quoted $list)"
+                'mkdir -p "$slow"'
+                'real=$(command -v rrsync)'
+                'cat > "$slow/throttle.py" <<"END_OF_PROGRAM"'
+                'import os, time'
+                'while True:'
+                '    data = os.read(0, 4096)'
+                '    if not data:'
+                '        break'
+                '    view = memoryview(data)'
+                '    while view:'
+                '        view = view[os.write(1, view):]'
+                '    time.sleep(0.01)'
+                'END_OF_PROGRAM'
+                'printf "#!/bin/sh\npython3 %s/throttle.py | exec %s \"\$@\"\n" "$slow" "$real" > "$slow/rrsync"'
+                'chmod +x "$slow/rrsync"'
+                'cp "$list" "$slow/authorized_keys.quick"'
+                'sed "s| $real pinned-sync-key-| $slow/rrsync pinned-sync-key-|" "$slow/authorized_keys.quick" > "$list"'
+                'echo "slowed=$(grep -c "$slow/rrsync" "$list")"'
+            )
+            Get-Answer -Run $made -Name 'slowed' | Should -Be '1' -Because ($made.Output -join ' | ')
+
+            # A file that is new to the copy.
+            Set-SourceFile -RelativePath 'General\film.bin' -Bytes (Get-NoiseBytes -Count 6000000 -Seed 9)
+            Use-PinnedSource
+
+            # The tool, as a process of its own: what a scheduled run is, or a window.
+            $entry = Join-Path -Path (Join-Path -Path (Split-Path -Parent $PSScriptRoot) -ChildPath 'windows') -ChildPath 'pinned-sync.ps1'
+            $startInfo = New-Object -TypeName System.Diagnostics.ProcessStartInfo
+            $startInfo.FileName = (Get-Process -Id $PID).Path
+            $startInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" push {1} -ConfigPath "{2}"' -f $entry, $script:PushName, $script:PushConfig
+            $startInfo.UseShellExecute = $false
+            $startInfo.CreateNoWindow = $true
+            $startInfo.RedirectStandardOutput = $true
+            $startInfo.RedirectStandardError = $true
+            $child = New-Object -TypeName System.Diagnostics.Process
+            $child.StartInfo = $startInfo
+            [void]$child.Start()
+            $said = $child.StandardOutput.ReadToEndAsync()
+            $null = $child.StandardError.ReadToEndAsync()
+
+            # Until rsync is at work on the new file inside the distribution, and a good
+            # part of the file has arrived.
+            $copying = $false
+            for ($attempt = 0; $attempt -lt 240 -and -not $copying -and -not $child.HasExited; $attempt++) {
+                Start-Sleep -Milliseconds 250
+                $look = Invoke-InWsl -Line @(
+                    "echo `"rsync=`$(pgrep -fc -- '--files-from=.*$($script:PushName).*fresh[.]list')`""
+                    "echo `"arriving=`$(find $(ConvertTo-Quoted "$($script:Copy)/.pinned-sync/tmp") -type f -size +400k 2>/dev/null | head -n 1)`""
+                )
+                $copying = ((Get-Answer -Run $look -Name 'rsync') -match '^[1-9]') -and ((Get-Answer -Run $look -Name 'arriving') -ne '')
+            }
+            $soFar = ''
+            if ($said.IsCompleted) { $soFar = [string]$said.Result }
+            $copying | Should -BeTrue -Because "the push should be copying the large file by now. It said: $soFar $(Get-ServerLog)"
+
+            # The tool goes away, as when its window is closed or a scheduled run is ended.
+            $child.Kill()
+            [void]$child.WaitForExit(10000)
+
+            $gone = $false
+            for ($attempt = 0; $attempt -lt 80 -and -not $gone; $attempt++) {
+                Start-Sleep -Milliseconds 250
+                $look = Invoke-InWsl -Line @("echo `"rsync=`$(pgrep -fc -- '--files-from=.*$($script:PushName)')`"")
+                $gone = ((Get-Answer -Run $look -Name 'rsync') -eq '0')
+            }
+            $gone | Should -BeTrue -Because 'rsync is to end inside the distribution when the tool has gone'
+
+            # It closed its connection properly, so the Linux host kept the part of the
+            # new file that had arrived, under the file's own name.
+            $size = ''
+            for ($attempt = 0; $attempt -lt 40 -and $size -notmatch '^[0-9]+$'; $attempt++) {
+                Start-Sleep -Milliseconds 250
+                $part = Invoke-InWsl -Line @("echo `"part=`$(stat -c %s $(ConvertTo-Quoted "$($script:Copy)/General/film.bin") 2>/dev/null)`"")
+                $size = Get-Answer -Run $part -Name 'part'
+            }
+            $size | Should -Match '^[0-9]+$' -Because 'the Linux host keeps the part of a new file that had arrived'
+            [int]$size | Should -BeGreaterThan 0
+            [int]$size | Should -BeLessThan 6000000
+            Write-Host "      Stopped with $size of 6000000 bytes at the destination."
+        }
+        finally {
+            if ($null -ne $child) {
+                if (-not $child.HasExited) { $child.Kill() }
+                $child.Dispose()
+            }
+            # The Linux host as it was: quick again.
+            Invoke-InWsl -Line @(
+                "slow=$(ConvertTo-Quoted $slow)"
+                "list=$(ConvertTo-Quoted $list)"
+                'if [ -s "$slow/authorized_keys.quick" ]; then cat "$slow/authorized_keys.quick" > "$list"; fi'
+                'rm -rf "$slow"'
+            ) | Out-Null
+        }
+
+        # The next push finds the part and completes the file.
+        $outcome = Invoke-TestPush
+        $text = Get-ShownText
+        $outcome.Pushed | Should -BeTrue -Because ($text + "`n" + (Get-ServerLog))
+        $state = Get-CopyState
+        $state.Complete | Should -BeTrue -Because $state.Said
+        $state.Files | Should -BeExactly @(Get-ExpectedCopy)
+        $state.Verified | Should -Be '0' -Because $state.Report
     }
 }
