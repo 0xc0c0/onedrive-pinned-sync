@@ -764,8 +764,9 @@ Describe 'A push from Windows, through WSL, to an SSH server inside the distribu
         }
 
         # The "Linux host" is made slow for this test, so that the copying of one file
-        # takes long enough to be stopped: a stand-in for rrsync lets what arrives through
-        # a little at a time (about 400 KB a second) and hands it to the real one.
+        # takes long enough to be stopped: a stand-in for rrsync starts the real one and
+        # hands it what arrives a little at a time (about 400 KB a second). It ends when
+        # the real one does.
         $slow = "$($script:HostRoot)/slow"
         $list = "$($script:HostRoot)/host-home/.ssh/authorized_keys"
         $child = $null
@@ -777,17 +778,30 @@ Describe 'A push from Windows, through WSL, to an SSH server inside the distribu
                 'mkdir -p "$slow"'
                 'real=$(command -v rrsync)'
                 'cat > "$slow/throttle.py" <<"END_OF_PROGRAM"'
-                'import os, time'
-                'while True:'
+                'import os, select, subprocess, sys, time'
+                'child = subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE)'
+                'out = child.stdin.fileno()'
+                'while child.poll() is None:'
+                '    ready, _, _ = select.select([0], [], [], 0.2)'
+                '    if not ready:'
+                '        continue'
                 '    data = os.read(0, 4096)'
                 '    if not data:'
                 '        break'
-                '    view = memoryview(data)'
-                '    while view:'
-                '        view = view[os.write(1, view):]'
+                '    try:'
+                '        view = memoryview(data)'
+                '        while view:'
+                '            view = view[os.write(out, view):]'
+                '    except BrokenPipeError:'
+                '        break'
                 '    time.sleep(0.01)'
+                'try:'
+                '    child.stdin.close()'
+                'except BrokenPipeError:'
+                '    pass'
+                'sys.exit(child.wait())'
                 'END_OF_PROGRAM'
-                'printf "#!/bin/sh\npython3 %s/throttle.py | exec %s \"\$@\"\n" "$slow" "$real" > "$slow/rrsync"'
+                'printf "#!/bin/sh\nexec python3 %s/throttle.py %s \"\$@\"\n" "$slow" "$real" > "$slow/rrsync"'
                 'chmod +x "$slow/rrsync"'
                 'cp "$list" "$slow/authorized_keys.quick"'
                 'sed "s| $real pinned-sync-key-| $slow/rrsync pinned-sync-key-|" "$slow/authorized_keys.quick" > "$list"'
@@ -811,23 +825,27 @@ Describe 'A push from Windows, through WSL, to an SSH server inside the distribu
             $child = New-Object -TypeName System.Diagnostics.Process
             $child.StartInfo = $startInfo
             [void]$child.Start()
-            $said = $child.StandardOutput.ReadToEndAsync()
             $null = $child.StandardError.ReadToEndAsync()
+            # What it says is kept line by line, for the message of a test that fails.
+            $said = New-Object -TypeName 'System.Collections.Generic.List[string]'
+            $line = $child.StandardOutput.ReadLineAsync()
 
             # Until rsync is at work on the new file inside the distribution, and a good
             # part of the file has arrived.
             $copying = $false
             for ($attempt = 0; $attempt -lt 240 -and -not $copying -and -not $child.HasExited; $attempt++) {
                 Start-Sleep -Milliseconds 250
+                while ($line.IsCompleted -and $null -ne $line.Result) {
+                    $said.Add([string]$line.Result)
+                    $line = $child.StandardOutput.ReadLineAsync()
+                }
                 $look = Invoke-InWsl -Line @(
                     "echo `"rsync=`$(pgrep -fc -- '--files-from=.*$($script:PushName).*fresh[.]list')`""
                     "echo `"arriving=`$(find $(ConvertTo-Quoted "$($script:Copy)/.pinned-sync/tmp") -type f -size +400k 2>/dev/null | head -n 1)`""
                 )
                 $copying = ((Get-Answer -Run $look -Name 'rsync') -match '^[1-9]') -and ((Get-Answer -Run $look -Name 'arriving') -ne '')
             }
-            $soFar = ''
-            if ($said.IsCompleted) { $soFar = [string]$said.Result }
-            $copying | Should -BeTrue -Because "the push should be copying the large file by now. It said: $soFar $(Get-ServerLog)"
+            $copying | Should -BeTrue -Because "the push should be copying the large file by now. It has exited: $($child.HasExited). It said: $($said -join ' | ') ... and the server: $(Get-ServerLog)"
 
             # The tool goes away, as when its window is closed or a scheduled run is ended.
             $child.Kill()
