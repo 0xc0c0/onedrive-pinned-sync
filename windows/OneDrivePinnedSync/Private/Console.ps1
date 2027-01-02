@@ -18,6 +18,25 @@ function Read-ConsoleLine {
     }
 }
 
+function Read-ConsoleSecret {
+    # Waits for something typed that is not to be shown, a password, and returns it as
+    # text. Returns $null when there is no more input.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)] [string] $Prompt
+    )
+
+    try {
+        $typed = Read-Host -Prompt $Prompt -AsSecureString
+        if ($null -eq $typed) { return $null }
+        return (New-Object -TypeName System.Net.NetworkCredential -ArgumentList '', $typed).Password
+    }
+    catch {
+        return $null
+    }
+}
+
 function Write-UserLine {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification = 'An interactive tool talks to the person at the console; this text is not data.')]
     [CmdletBinding()]

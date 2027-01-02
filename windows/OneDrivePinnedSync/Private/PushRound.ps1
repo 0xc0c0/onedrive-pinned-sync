@@ -123,9 +123,14 @@ function Invoke-PushRound {
         [Parameter(Mandatory = $true)] [string] $StateFolder,
         [switch] $Preview,
         [switch] $Thorough,
-        [switch] $AllowLargeDeletion
+        [switch] $AllowLargeDeletion,
+        # The way to the Linux host: Tunnel, once a VPN tunnel has been brought up, and
+        # Via, the address of the host through it. It outlives this attempt, so that a
+        # second attempt uses the tunnel the first one started; the caller closes it.
+        [AllowNull()] $Route = $null
     )
 
+    if ($null -eq $Route) { $Route = [pscustomobject]@{ Tunnel = $null; Via = '' } }
     $configurationName = [string]$Configuration.Name
     $exclude = @($Configuration.Exclude | Where-Object { $_ })
     $stateName = $script:RemoteStateFolder
@@ -229,6 +234,7 @@ function Invoke-PushRound {
         Configuration = $Configuration
         Distribution  = [string]$Configuration.WslDistribution
         Run           = $run
+        Via           = [string]$Route.Via
     }
     $manifestText = ConvertTo-ManifestText -Entry $entries
     Write-TextFile -Path (Join-Path -Path $run -ChildPath 'files.list') -Text (ConvertTo-FileListText -Path $paths)
@@ -268,6 +274,24 @@ function Invoke-PushRound {
     # --- 4. Is this the destination? ----------------------------------------------------
     Write-UserLine 'Connecting to the Linux host...'
     $step = Invoke-PushStep -Context $context -Verb 'compare' -TimeoutSeconds 300
+    $vpnAddress = [string](Get-PropertyValue $Configuration 'VpnAddress' '')
+    if (-not $step.Ok -and $step.Lost -and $vpnAddress -ne '' -and $null -eq $Route.Tunnel) {
+        # The host does not answer from here. That is what the VPN add-on is for: a
+        # tunnel inside WSL, for this push only. (When the host does answer, as it does
+        # while a VPN client on Windows is connected, the tunnel is not started.)
+        Write-UserLine '  It does not answer from here. Starting the VPN tunnel inside WSL...'
+        $tunnel = Start-PushTunnel -Configuration $Configuration
+        if (-not $tunnel.Up) {
+            foreach ($line in @($tunnel.Problem)) { Write-UserLine "  $line" }
+            Write-UserLine "  $untouched"
+            return (New-PushOutcome -Name $configurationName -Problem 'The Linux host does not answer, and the VPN tunnel did not come up.')
+        }
+        $Route.Tunnel = $tunnel
+        $Route.Via = $vpnAddress
+        $context.Via = $vpnAddress
+        Write-UserLine "  The tunnel is up. The Linux host is reached through it, at $vpnAddress."
+        $step = Invoke-PushStep -Context $context -Verb 'compare' -TimeoutSeconds 300
+    }
     if (-not $step.Ok -and $step.Busy) {
         $minutes = [int][Math]::Ceiling(($script:BusyRetryCount * $script:BusyRetrySeconds) / 60.0)
         Write-UserLine '  The Linux host says that another session has the destination folder: a push that was cut off'
@@ -455,6 +479,15 @@ function Invoke-PushRound {
             # Every file that arrived whole is there to stay, and is not sent again.
             Write-UserLine "  The connection to the Linux host did not hold. What has arrived is kept. Trying again in $($script:SendRetrySeconds) seconds ($($attempt + 1) of $($script:SendAttempts))..."
             Wait-Seconds -Seconds $script:SendRetrySeconds
+            if ($null -ne $Route.Tunnel -and -not (Test-PushTunnel -Tunnel $Route.Tunnel)) {
+                # It was the tunnel that went. A new one, for what is left to do.
+                Write-UserLine '  The VPN tunnel has gone down. Starting it again...'
+                Stop-PushTunnel -Tunnel $Route.Tunnel
+                $Route.Tunnel = $null
+                $tunnel = Start-PushTunnel -Configuration $Configuration
+                if ($tunnel.Up) { $Route.Tunnel = $tunnel }
+                else { foreach ($line in @($tunnel.Problem)) { Write-UserLine "  $line" } }
+            }
         }
         if (-not $step.Ok) {
             Show-StepProblem -Step $step

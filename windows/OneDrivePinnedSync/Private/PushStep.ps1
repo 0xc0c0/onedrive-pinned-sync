@@ -105,7 +105,8 @@ function Invoke-PushStep {
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param(
-        # Configuration, Distribution and Run (the folder of working files).
+        # Configuration, Distribution and Run (the folder of working files); and Via,
+        # the address of the Linux host through the VPN tunnel when one is up.
         [Parameter(Mandatory = $true)] $Context,
         [Parameter(Mandatory = $true)] [string] $Verb,
         [AllowEmptyCollection()] [string[]] $Value = @(),
@@ -130,6 +131,9 @@ function Invoke-PushStep {
         Argument       = $arguments
         TimeoutSeconds = $TimeoutSeconds
     }
+    # With the VPN tunnel up, the Linux host is reached at its address on the VPN.
+    $via = [string](Get-PropertyValue $Context 'Via' '')
+    if ($via -ne '') { $call['Setting'] = @{ PINNED_SYNC_VIA = $via } }
     if ($ProgressWord -ne '') {
         # The state is kept where the script block finds it whatever it is called through.
         $script:PushProgress = @{ Count = 0; Word = $ProgressWord; Clock = [System.Diagnostics.Stopwatch]::StartNew() }

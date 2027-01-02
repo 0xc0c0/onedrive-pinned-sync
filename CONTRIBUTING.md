@@ -91,6 +91,12 @@ A test of a new way for a push to go wrong should do the same.
 or ends it, and pushes again. It is the test to run before changing anything about how
 rsync is started or stopped, or about the script for the Linux host.
 
+`tests/Tunnel.Tests.ps1` brings a real OpenVPN tunnel up and down, to a VPN server that
+`tests/vpn-lab.sh` sets up in a network of its own on the same computer. It is root and
+changes the computer's network while it runs, so it has to be asked for with
+`PINNED_SYNC_VPN_TESTS=1`, which CI sets. Everything else about the VPN add-on is tested
+without a tunnel (`tests/Vpn.Tests.ps1`, `tests/VpnProfile.Tests.ps1`).
+
 `tests/Wsl.Tests.ps1` works inside your real distribution, which is why it has to be asked
 for. It creates two folders under `~/.config/onedrive-pinned-sync` and one under `/tmp`,
 and starts an SSH server there as your account in the distribution, on a port of
@@ -149,6 +155,11 @@ it runs only with `PINNED_SYNC_WSL_INSTALL_TESTS=1` as well, which CI sets.
   (`Invoke-NativeCommand -HoldInput`), and the script ends rsync when that input closes
   (`GUARD`). So whatever runs long inside WSL has to go through `run_rsync`, or watch the
   input the same way: nothing may carry on in there after the tool has gone.
+- What the VPN add-on is given in trust (a profile with a private key, passwords) goes
+  from the prompt to the Linux distribution on standard input and nowhere else: not onto
+  a command line, not into the settings file, not into a log or a message. A profile is
+  never used as it is: `ConvertTo-TunnelProfile` decides what of it is kept, and a line
+  that could run a program as root is not.
 - The script for the Linux host (`Resources/pinned-sync-receive.sh`) is carried inside
   the quoted block of commands a person pastes, so it may hold no single quote and no
   exclamation mark; a test checks that. It must run in dash, bash, zsh and busybox, which

@@ -9,6 +9,7 @@ check that everything is ready, and push.
   pinned-sync list            Show the configurations
   pinned-sync edit [name]     Change a configuration
   pinned-sync ssh [name]      Set up, repair or test SSH inside WSL for a configuration
+  pinned-sync vpn [name]      Set up or test a VPN tunnel inside WSL that a push starts when it needs it
   pinned-sync check [name]    Report whether this computer and the configurations are ready
   pinned-sync fix [name]      Offer to put right what the check found and this tool can do itself
   pinned-sync push [name]     Copy the source folder to the Linux host, and check the result
@@ -21,7 +22,7 @@ that change settings ask questions, so run them in a console window; so does fix
 it changes anything. check and push ask nothing.
 
 .PARAMETER Command
-add, list, edit, ssh, check, fix, push, schedule, remove or help.
+add, list, edit, ssh, vpn, check, fix, push, schedule, remove or help.
 
 .PARAMETER Name
 The configuration the command is about. Where it is left out and there are several, the
@@ -56,7 +57,7 @@ to a log as well, and a record of the run is kept for the check to report.
 With schedule: how often to push, such as 15m, 1h, 4h or 1d. With it, nothing is asked.
 
 .PARAMETER Off
-With schedule: remove the schedule.
+With schedule: remove the schedule. With vpn: stop using the VPN add-on for a configuration.
 
 .PARAMETER ShowWindow
 With schedule and -Every: show a console window while a scheduled push runs.

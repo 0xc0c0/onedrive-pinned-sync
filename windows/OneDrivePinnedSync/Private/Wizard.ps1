@@ -355,7 +355,11 @@ function Read-ConfigurationAnswer {
     }
 
     $distribution = ''
-    if ($null -ne $Existing) { $distribution = [string]$Existing.WslDistribution }
+    $vpnAddress = ''
+    if ($null -ne $Existing) {
+        $distribution = [string]$Existing.WslDistribution
+        $vpnAddress = [string](Get-PropertyValue $Existing 'VpnAddress' '')
+    }
 
     return [pscustomobject][ordered]@{
         Name            = $name
@@ -367,6 +371,7 @@ function Read-ConfigurationAnswer {
         RemotePath      = (ConvertTo-RemotePath -Value $remotePath)
         WslDistribution = $distribution
         Exclude         = [string[]]$exclude
+        VpnAddress      = $vpnAddress
     }
 }
 
@@ -388,4 +393,8 @@ function Show-ConfigurationSummary {
     Write-UserLine "    to            $(Get-DestinationText $Configuration)   (SSH port $($Configuration.RemotePort); $where)"
     Write-UserLine "    skipping      $skipped"
     Write-UserLine "    WSL           $distribution"
+    $vpnAddress = [string](Get-PropertyValue $Configuration 'VpnAddress' '')
+    if ($vpnAddress -ne '') {
+        Write-UserLine "    VPN           a tunnel inside WSL when the host does not answer (the host is at $vpnAddress on it)"
+    }
 }

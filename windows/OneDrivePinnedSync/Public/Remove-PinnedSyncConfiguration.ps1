@@ -68,6 +68,12 @@ function Remove-PinnedSyncConfiguration {
             else {
                 Write-UserLine 'There was no key to delete.'
             }
+            # With it goes the VPN profile, which is kept there for root.
+            if ([string](Get-PropertyValue $configuration 'VpnAddress' '') -ne '') {
+                $profileRemoval = Invoke-WslHelper -Distribution $distribution -AsRoot -Verb 'vpn-remove' -Argument @([string]$configuration.Name) -TimeoutSeconds 60
+                if ($profileRemoval.TimedOut -or $profileRemoval.ExitCode -ne 0) { Write-UserLine (Get-HelperFailure $profileRemoval) }
+                else { Write-UserLine 'Its VPN profile was deleted.' }
+            }
         }
     }
 

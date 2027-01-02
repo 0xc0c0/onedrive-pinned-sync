@@ -16,6 +16,7 @@
         'Get-PinnedSyncPrerequisite'
         'Get-PinnedSyncSchedule'
         'Initialize-PinnedSyncSsh'
+        'Initialize-PinnedSyncVpn'
         'Invoke-PinnedSyncCommand'
         'Invoke-PinnedSyncPush'
         'Remove-PinnedSyncConfiguration'

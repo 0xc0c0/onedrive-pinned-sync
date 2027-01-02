@@ -118,11 +118,15 @@ function Test-RemoteLogin {
     [OutputType([pscustomobject])]
     param(
         [Parameter(Mandatory = $true)] [string] $Distribution,
-        [Parameter(Mandatory = $true)] $Configuration
+        [Parameter(Mandatory = $true)] $Configuration,
+        # The address of the Linux host through the VPN tunnel, when one is up.
+        [AllowEmptyString()] [string] $Via = ''
     )
 
     $arguments = @($Configuration.Name, $Configuration.RemoteHost, [string]$Configuration.RemotePort, $Configuration.RemoteUser)
-    $run = Invoke-WslHelper -Distribution $Distribution -Verb 'login' -Argument $arguments -TimeoutSeconds 120
+    $setting = @{}
+    if ($Via -ne '') { $setting['PINNED_SYNC_VIA'] = $Via }
+    $run = Invoke-WslHelper -Distribution $Distribution -Verb 'login' -Argument $arguments -TimeoutSeconds 120 -Setting $setting
 
     $state = Get-HelperValue $run 'login'
     $detail = @(Get-HelperValueList $run 'detail')
